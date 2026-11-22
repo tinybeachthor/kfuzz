@@ -16,6 +16,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+use crate::proc;
 
 /// Kani reports source locations relative to the Cargo *workspace* root
 /// (`demo/src/lib.rs`), but everything else in kfuzz (`assist`, the targets
@@ -154,18 +157,16 @@ pub struct Run {
 /// substring match by default, so `check_rle` would also run `check_rle_v2`, and
 /// the results of several harnesses would be mixed into one verdict.
 pub fn run(root: &Path, harness: &str, timeout_secs: u64, kani_args: &[String]) -> Result<Run, String> {
-    // `timeout -k` escalates to SIGKILL. CBMC children can still outlive cargo-kani;
-    // a process-group kill is on the roadmap.
-    let out = Command::new("timeout")
-        .args(["-k", "10", &timeout_secs.to_string(), "cargo", "kani", "--harness", harness, "--exact"])
-        .args(kani_args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run `timeout cargo kani` (is Kani installed?): {e}"))?;
+    // Kani runs in its own process group, which is killed on timeout, on interrupt,
+    // and after exit if anything (typically cbmc) is left; see proc.rs.
+    let mut cmd = Command::new("cargo");
+    cmd.args(["kani", "--harness", harness, "--exact"]).args(kani_args).current_dir(root);
+    let out = proc::run(cmd, Duration::from_secs(timeout_secs), Duration::from_secs(10)).map_err(|e| match e {
+        proc::RunError::Spawn(e) => format!("could not run `cargo kani` (is Kani installed?): {e}"),
+        proc::RunError::Interrupted => e.to_string(),
+    })?;
 
-    let mut raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    raw.push_str(&String::from_utf8_lossy(&out.stderr));
-    let code = out.status.code();
+    let raw = out.output;
     let mut checks = parse_checks(&raw);
     if let Some(rebase) = Rebase::detect(root) {
         for c in &mut checks {
@@ -173,8 +174,8 @@ pub fn run(root: &Path, harness: &str, timeout_secs: u64, kani_args: &[String]) 
         }
     }
     Ok(Run {
-        timed_out: matches!(code, Some(124) | Some(137)),
-        exit_ok: out.status.success(),
+        timed_out: out.timed_out,
+        exit_ok: out.success,
         checks,
         playbacks: parse_playbacks(&raw),
         raw,

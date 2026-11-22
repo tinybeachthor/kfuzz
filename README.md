@@ -126,8 +126,11 @@ where proofs time out.
   reachable through `pub mod`.
 - **Assist** inserts at line granularity. Point it at a statement inside the
   branch you want reached.
-- **Timeouts** use `timeout -k`. Stray CBMC processes may need a process-group
-  kill.
+- **Process handling** is Unix-only. Kani runs in its own process group, which
+  is killed (SIGTERM, then SIGKILL after 10 s) when the `--timeout` expires,
+  when `cargo-kfuzz` receives SIGINT/SIGTERM/SIGHUP, and after Kani exits if
+  anything is left over. No external `timeout` command is needed. An interrupt
+  during `assist` still restores the edited source file.
 - Inherits Kani's own gaps: no aliasing model (add Miri), no concurrency,
   per-monomorphization generics.
 

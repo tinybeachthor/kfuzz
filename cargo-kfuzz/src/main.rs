@@ -10,6 +10,7 @@
 
 mod discover;
 mod kani;
+mod proc;
 mod triage;
 mod util;
 
