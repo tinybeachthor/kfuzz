@@ -127,7 +127,8 @@ fn selected(o: &Opts) -> Result<Vec<discover::Harness>, String> {
     }
     let Some(want) = &o.harness else { return Ok(all) };
     let known: Vec<String> = all.iter().map(|h| h.name.clone()).collect();
-    let hit: Vec<_> = all.into_iter().filter(|x| &x.name == want).collect();
+    // Short name or module-qualified (`proofs::check_rle`); short names are unique.
+    let hit: Vec<_> = all.into_iter().filter(|x| &x.name == want || &x.qualified() == want).collect();
     if hit.is_empty() {
         return Err(format!("no harness named `{want}`; found: {}", known.join(", ")));
     }
@@ -192,7 +193,7 @@ fn triage(o: &Opts) -> Result<(), String> {
     let mut fresh = Vec::new();
     for h in &harnesses {
         eprint!("kani {:<28} ", h.name);
-        let run = kani::run(&o.root, &h.name, o.timeout, &o.kani_args)?;
+        let run = kani::run(&o.root, &h.qualified(), o.timeout, &o.kani_args)?;
         fs::write(state.join("logs").join(format!("{}.log", h.name)), &run.raw).map_err(|e| e.to_string())?;
         let verdict = triage::classify(&run);
 
@@ -299,6 +300,14 @@ fn assist(o: &Opts) -> Result<(), String> {
     let [harness, loc] = o.positional.as_slice() else {
         return Err(format!("assist needs <harness> <file:line>\n\n{USAGE}"));
     };
+    // Resolve the harness first, before the source file is touched. Short or
+    // module-qualified names are accepted; everything keyed by name below uses the short one.
+    let all = discover::find(&o.root)?;
+    let resolved = all
+        .iter()
+        .find(|h| &h.name == harness || &h.qualified() == harness)
+        .ok_or_else(|| format!("no harness named `{harness}`; found: {}", all.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+    let (harness, qualified) = (resolved.name.as_str(), resolved.qualified());
     let (file, line) = loc.rsplit_once(':').ok_or("expected <file:line>")?;
     let line: usize = line.parse().map_err(|_| "line must be a number")?;
     // Targets are written relative to --root, but a path copied from a raw Kani
@@ -330,7 +339,7 @@ fn assist(o: &Opts) -> Result<(), String> {
     let mut args = o.kani_args.clone();
     args.extend(o.assist_args.iter().cloned());
     eprintln!("asking Kani for an input reaching {loc} ...");
-    let run = kani::run(&o.root, harness, o.timeout, &args);
+    let run = kani::run(&o.root, &qualified, o.timeout, &args);
     drop(guard); // restore the source before anything else can fail
     let run = run?;
     let log = state_dir(o).join("logs").join(format!("assist-{harness}.log"));

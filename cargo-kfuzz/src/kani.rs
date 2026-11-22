@@ -149,11 +149,15 @@ pub struct Run {
     pub raw: String,
 }
 
+/// Runs one harness, given by its module-qualified name (`proofs::check_rle`, see
+/// `Harness::qualified`). `--exact` matters: Kani's `--harness` filter is a
+/// substring match by default, so `check_rle` would also run `check_rle_v2`, and
+/// the results of several harnesses would be mixed into one verdict.
 pub fn run(root: &Path, harness: &str, timeout_secs: u64, kani_args: &[String]) -> Result<Run, String> {
     // `timeout -k` escalates to SIGKILL. CBMC children can still outlive cargo-kani;
     // a process-group kill is on the roadmap.
     let out = Command::new("timeout")
-        .args(["-k", "10", &timeout_secs.to_string(), "cargo", "kani", "--harness", harness])
+        .args(["-k", "10", &timeout_secs.to_string(), "cargo", "kani", "--harness", harness, "--exact"])
         .args(kani_args)
         .current_dir(root)
         .output()

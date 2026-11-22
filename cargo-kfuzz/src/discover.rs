@@ -15,6 +15,34 @@ pub struct Harness {
     pub file: PathBuf,
 }
 
+impl Harness {
+    /// The name Kani matches with `--exact`: module path inside the crate, without
+    /// the crate name (`proofs::check_rle`; just `check_rle` at the crate root).
+    pub fn qualified(&self) -> String {
+        if self.module.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.module, self.name)
+        }
+    }
+}
+
+/// Logs, corpus directories, fuzz targets and verdict rows are all keyed by the
+/// short harness name, so two harnesses sharing one would silently merge.
+fn check_unique(harnesses: &[Harness]) -> Result<(), String> {
+    for (i, h) in harnesses.iter().enumerate() {
+        if let Some(other) = harnesses[..i].iter().find(|o| o.name == h.name) {
+            return Err(format!(
+                "harness name `{}` is used twice ({} and {}); kfuzz keys fuzz targets, corpora and verdicts by name, so rename one",
+                h.name,
+                other.qualified(),
+                h.qualified()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn find(root: &Path) -> Result<Vec<Harness>, String> {
     let src = root.join("src");
     let mut files = Vec::new();
@@ -30,6 +58,7 @@ pub fn find(root: &Path) -> Result<Vec<Harness>, String> {
             out.push(Harness { name, module: module.clone(), file: file.clone() });
         }
     }
+    check_unique(&out)?;
     Ok(out)
 }
 
@@ -89,6 +118,24 @@ mod tests {
     fn scans_harnesses() {
         let src = "#[kfuzz::harness(crate::f)]\nfn check_f(a: u32) {}\n\n#[kfuzz::harness(crate::g, unwind = 9)]\n#[allow(dead_code)]\npub fn check_g() {}\n";
         assert_eq!(scan(src), vec!["check_f", "check_g"]);
+    }
+
+    fn h(name: &str, module: &str) -> Harness {
+        Harness { name: name.into(), module: module.into(), file: PathBuf::new() }
+    }
+
+    #[test]
+    fn qualified_names_match_kanis_exact_form() {
+        assert_eq!(h("check_rle", "proofs").qualified(), "proofs::check_rle");
+        assert_eq!(h("check_rle", "a::b").qualified(), "a::b::check_rle");
+        assert_eq!(h("check_rle", "").qualified(), "check_rle");
+    }
+
+    #[test]
+    fn duplicate_short_names_are_rejected() {
+        assert!(check_unique(&[h("check_a", "x"), h("check_b", "x"), h("check_a_big", "y")]).is_ok());
+        let err = check_unique(&[h("check_a", "x"), h("check_a", "y")]).unwrap_err();
+        assert!(err.contains("x::check_a") && err.contains("y::check_a"), "{err}");
     }
 
     #[test]
