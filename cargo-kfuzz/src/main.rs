@@ -125,10 +125,13 @@ fn selected(o: &Opts) -> Result<Vec<discover::Harness>, String> {
     if all.is_empty() {
         return Err("no #[kfuzz::harness] functions found under src/".into());
     }
-    Ok(match &o.harness {
-        Some(h) => all.into_iter().filter(|x| &x.name == h).collect(),
-        None => all,
-    })
+    let Some(want) = &o.harness else { return Ok(all) };
+    let known: Vec<String> = all.iter().map(|h| h.name.clone()).collect();
+    let hit: Vec<_> = all.into_iter().filter(|x| &x.name == want).collect();
+    if hit.is_empty() {
+        return Err(format!("no harness named `{want}`; found: {}", known.join(", ")));
+    }
+    Ok(hit)
 }
 
 // ---------------------------------------------------------------- init
@@ -186,7 +189,7 @@ fn triage(o: &Opts) -> Result<(), String> {
     fs::create_dir_all(state.join("targets")).map_err(|e| e.to_string())?;
     fs::create_dir_all(state.join("logs")).map_err(|e| e.to_string())?;
 
-    let mut rows = Vec::new();
+    let mut fresh = Vec::new();
     for h in &harnesses {
         eprint!("kani {:<28} ", h.name);
         let run = kani::run(&o.root, &h.name, o.timeout, &o.kani_args)?;
@@ -209,15 +212,26 @@ fn triage(o: &Opts) -> Result<(), String> {
             fs::write(state.join("targets").join(format!("{}.txt", h.name)), text).map_err(|e| e.to_string())?;
         }
         eprintln!("{:<15} seeds+{seeds}", verdict.label());
-        rows.push((h.name.clone(), verdict));
+        fresh.push(triage::Row::new(&h.name, &verdict));
     }
 
-    let tsv: String = rows.iter().map(|(n, v)| format!("{n}\t{}\t{}\n", v.label(), v.detail().replace('\t', " "))).collect();
-    fs::write(state.join("triage.tsv"), tsv).map_err(|e| e.to_string())?;
+    // Merge into the earlier results: triaging one harness must not forget the rest.
+    let tsv = state.join("triage.tsv");
+    let old = triage::parse_rows(&fs::read_to_string(&tsv).unwrap_or_default());
+    let order: Vec<String> = discover::find(&o.root)?.into_iter().map(|h| h.name).collect();
+    let rows = triage::merge_rows(&order, old, fresh.clone());
+    // Write-then-rename so an interrupted run can't leave a truncated table behind.
+    let tmp = state.join("triage.tsv.tmp");
+    fs::write(&tmp, triage::format_rows(&rows)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &tsv).map_err(|e| e.to_string())?;
 
     println!("\n{:<28} {:<15} detail", "harness", "verdict");
-    for (n, v) in &rows {
-        println!("{n:<28} {:<15} {}", v.label(), v.detail());
+    for r in &rows {
+        println!("{:<28} {:<15} {}", r.name, r.label, r.detail);
+    }
+    let kept: Vec<&str> = rows.iter().filter(|r| !fresh.iter().any(|f| f.name == r.name)).map(|r| r.name.as_str()).collect();
+    if !kept.is_empty() {
+        println!("\n(not re-run; earlier verdicts kept for: {})", kept.join(", "));
     }
     println!("\nlogs: {}/logs   targets: {}/targets", state.display(), state.display());
     Ok(())
@@ -226,13 +240,7 @@ fn triage(o: &Opts) -> Result<(), String> {
 fn read_triage(o: &Opts) -> Result<Vec<(String, String)>, String> {
     let path = state_dir(o).join("triage.tsv");
     let text = fs::read_to_string(&path).map_err(|_| "no triage results yet; run `cargo kfuzz triage` first".to_string())?;
-    Ok(text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(3, '\t');
-            Some((f.next()?.to_string(), f.next()?.to_string()))
-        })
-        .collect())
+    Ok(triage::parse_rows(&text).into_iter().map(|r| (r.name, r.label)).collect())
 }
 
 // ---------------------------------------------------------------- fuzz
@@ -240,7 +248,13 @@ fn read_triage(o: &Opts) -> Result<Vec<(String, String)>, String> {
 fn fuzz(o: &Opts) -> Result<(), String> {
     let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
     let mut crashed = Vec::new();
-    for (name, verdict) in read_triage(o)? {
+    let results = read_triage(o)?;
+    if let Some(h) = &o.harness {
+        if !results.iter().any(|(n, _)| n == h) {
+            return Err(format!("no triage result for `{h}`; run `cargo kfuzz triage --harness {h}` first"));
+        }
+    }
+    for (name, verdict) in results {
         if o.harness.as_ref().is_some_and(|h| h != &name) || (verdict == "proved" && !o.all) {
             continue;
         }

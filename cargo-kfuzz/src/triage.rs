@@ -32,6 +32,46 @@ impl Verdict {
     }
 }
 
+/// One line of `.kfuzz/triage.tsv`: `harness <TAB> verdict <TAB> detail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub name: String,
+    pub label: String,
+    pub detail: String,
+}
+
+impl Row {
+    pub fn new(name: &str, v: &Verdict) -> Self {
+        Self { name: name.to_string(), label: v.label().to_string(), detail: v.detail().replace(['\t', '\n'], " ") }
+    }
+}
+
+pub fn parse_rows(text: &str) -> Vec<Row> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            Some(Row { name: f.next()?.to_string(), label: f.next()?.to_string(), detail: f.next().unwrap_or("").to_string() })
+        })
+        .collect()
+}
+
+pub fn format_rows(rows: &[Row]) -> String {
+    rows.iter().map(|r| format!("{}\t{}\t{}\n", r.name, r.label, r.detail)).collect()
+}
+
+/// Combines earlier results with the ones just produced. A fresh row replaces the
+/// old row for the same harness; every other harness keeps its earlier verdict, so
+/// triaging one harness never forgets the rest. Rows follow `order` (the harnesses
+/// currently in the source), which also drops harnesses that no longer exist.
+pub fn merge_rows(order: &[String], old: Vec<Row>, fresh: Vec<Row>) -> Vec<Row> {
+    order
+        .iter()
+        .filter_map(|name| {
+            fresh.iter().rev().find(|r| &r.name == name).or_else(|| old.iter().rev().find(|r| &r.name == name)).cloned()
+        })
+        .collect()
+}
+
 pub fn classify(run: &Run) -> Verdict {
     if run.timed_out {
         return Verdict::Inconclusive { reason: "timeout".into(), targets: vec![] };
@@ -79,6 +119,41 @@ mod tests {
 
     fn check(name: &str, status: Status, desc: &str) -> Check {
         Check { name: name.into(), status, description: desc.into(), location: Some("src/lib.rs:9:1 in function f".into()) }
+    }
+
+    fn row(name: &str, label: &str, detail: &str) -> Row {
+        Row { name: name.into(), label: label.into(), detail: detail.into() }
+    }
+
+    #[test]
+    fn merge_keeps_other_harnesses() {
+        let order: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let old = vec![row("a", "proved", ""), row("b", "counterexample", "x"), row("c", "inconclusive", "timeout")];
+        let fresh = vec![row("b", "proved", "")];
+        assert_eq!(
+            merge_rows(&order, old, fresh),
+            vec![row("a", "proved", ""), row("b", "proved", ""), row("c", "inconclusive", "timeout")]
+        );
+    }
+
+    #[test]
+    fn merge_follows_current_harnesses() {
+        let order: Vec<String> = ["a", "new"].map(String::from).to_vec();
+        // `gone` no longer exists in the source; `new` was never triaged, so it has no row yet.
+        let old = vec![row("gone", "proved", ""), row("a", "proved", "")];
+        assert_eq!(merge_rows(&order, old, vec![]), vec![row("a", "proved", "")]);
+        // first ever run
+        let first = vec![row("a", "proved", ""), row("new", "inconclusive", "timeout")];
+        assert_eq!(merge_rows(&order, vec![], first.clone()), first);
+    }
+
+    #[test]
+    fn tsv_round_trip() {
+        let rows = vec![row("a", "proved", ""), row("b", "counterexample", "src/lib.rs:17: r.map_or(true, |n| n <= 64)")];
+        assert_eq!(parse_rows(&format_rows(&rows)), rows);
+        // Row::new keeps a detail on one line so it survives the round trip
+        let v = Verdict::Counterexample { failures: vec!["a\tb\nc".into()] };
+        assert_eq!(parse_rows(&format_rows(&[Row::new("h", &v)])), vec![row("h", "counterexample", "a b c")]);
     }
 
     #[test]
