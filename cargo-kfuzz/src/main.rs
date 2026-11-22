@@ -315,10 +315,18 @@ fn assist(o: &Opts) -> Result<(), String> {
     let run = kani::run(&o.root, harness, o.timeout, &args);
     drop(guard); // restore the source before anything else can fail
     let run = run?;
+    let log = state_dir(o).join("logs").join(format!("assist-{harness}.log"));
+    fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::write(&log, &run.raw).map_err(|e| e.to_string())?;
 
-    let probe_check = run.checks.iter().find(|c| c.description.contains(MARKER));
-    match probe_check.map(|c| &c.status) {
-        Some(kani::Status::Failure) => {
+    // Kani's contract instrumentation clones the function body into several
+    // variants, so the probe shows up as several checks (some UNREACHABLE).
+    // Any one of them failing means the line was reached.
+    let probes: Vec<&kani::Status> =
+        run.checks.iter().filter(|c| c.description.contains(MARKER)).map(|c| &c.status).collect();
+    let reached = probes.iter().any(|s| **s == kani::Status::Failure);
+    match probes.first() {
+        Some(_) if reached => {
             let mut n = 0;
             for pb in &run.playbacks {
                 if util::write_seed(&corpus_dir(o, harness), "assist", &pb.concat())? {
@@ -332,7 +340,7 @@ fn assist(o: &Opts) -> Result<(), String> {
             "not reached within the assist bound ({}); NOT a proof of unreachability",
             o.assist_args.join(" ")
         ),
-        None => println!("probe check not found in Kani output; see the log with --kani-args or rerun manually"),
+        None => println!("probe check not found in Kani output; see {}", log.display()),
     }
     Ok(())
 }
