@@ -287,6 +287,10 @@ fn assist(o: &Opts) -> Result<(), String> {
     };
     let (file, line) = loc.rsplit_once(':').ok_or("expected <file:line>")?;
     let line: usize = line.parse().map_err(|_| "line must be a number")?;
+    // Targets are written relative to --root, but a path copied from a raw Kani
+    // log is workspace-relative; accept both, preferring the one that exists here.
+    let rebased = if o.root.join(file).exists() { None } else { kani::Rebase::detect(&o.root).and_then(|r| r.file(file)) };
+    let file = rebased.as_deref().unwrap_or(file);
     let path = o.root.join(file);
     let original = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
 
