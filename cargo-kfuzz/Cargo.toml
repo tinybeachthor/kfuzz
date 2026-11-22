@@ -1,0 +1,12 @@
+[package]
+name = "cargo-kfuzz"
+version = "0.1.0"
+edition = "2021"
+description = "Kani triage -> solver-seeded, target-scoped fuzzing"
+
+# std only, on purpose: easy to build anywhere.
+[dependencies]
+
+[[bin]]
+name = "cargo-kfuzz"
+path = "src/main.rs"

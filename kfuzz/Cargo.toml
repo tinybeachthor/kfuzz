@@ -1,0 +1,12 @@
+[package]
+name = "kfuzz"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime for kfuzz: one harness, two engines (Kani proofs + directed fuzzing)"
+
+[features]
+default = ["macros"]
+macros = ["dep:kfuzz-macros"]
+
+[dependencies]
+kfuzz-macros = { path = "../kfuzz-macros", optional = true }

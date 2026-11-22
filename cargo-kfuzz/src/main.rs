@@ -1,0 +1,338 @@
+//! cargo-kfuzz: Kani triage, then solver-seeded, target-scoped fuzzing.
+//!
+//!   cargo kfuzz init                      generate fuzz/ targets from #[kfuzz::harness] fns
+//!   cargo kfuzz triage                    run Kani per harness, sort into proved / counterexample /
+//!                                         inconclusive, write solver inputs into the fuzz corpus
+//!   cargo kfuzz fuzz                      fuzz every harness that isn't proved
+//!   cargo kfuzz assist <harness> <file:line>
+//!                                         ask Kani for an input that reaches a line the fuzzer
+//!                                         can't, and add it to the corpus
+
+mod discover;
+mod kani;
+mod triage;
+mod util;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use triage::Verdict;
+
+const USAGE: &str = "\
+usage: cargo kfuzz <init|triage|fuzz|assist> [options]
+
+  assist <harness> <file:line>   ask Kani for an input reaching <file:line>
+
+options:
+  --root DIR            crate root (default: .)
+  --harness NAME        only this harness (triage, fuzz)
+  --timeout SECS        Kani budget per harness (default: 60)
+  --fuzz-time SECS      fuzzing budget per harness (default: 300)
+  --all                 fuzz proved harnesses too
+  --kani-args \"...\"     replace the default Kani arguments
+  --assist-args \"...\"   replace the extra arguments used for assist queries
+  --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")";
+
+// Check these against your Kani version: unstable flag names have changed over time.
+const DEFAULT_KANI_ARGS: &str = "-Z function-contracts -Z concrete-playback --concrete-playback=print";
+// Reachability queries don't need complete unwinding: any input found within a
+// small bound is a real input. "Not found" is NOT a proof of unreachability.
+const DEFAULT_ASSIST_ARGS: &str = "--unwind 8 --no-unwinding-checks";
+
+struct Opts {
+    root: PathBuf,
+    harness: Option<String>,
+    timeout: u64,
+    fuzz_time: u64,
+    all: bool,
+    kani_args: Vec<String>,
+    assist_args: Vec<String>,
+    fuzz_cmd: Vec<String>,
+    positional: Vec<String>,
+}
+
+fn split(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        root: PathBuf::from("."),
+        harness: None,
+        timeout: 60,
+        fuzz_time: 300,
+        all: false,
+        kani_args: split(DEFAULT_KANI_ARGS),
+        assist_args: split(DEFAULT_ASSIST_ARGS),
+        fuzz_cmd: split("cargo +nightly fuzz"),
+        positional: Vec::new(),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |flag: &str| it.next().cloned().ok_or(format!("{flag} needs a value"));
+        match a.as_str() {
+            "--root" => o.root = PathBuf::from(val(a)?),
+            "--harness" => o.harness = Some(val(a)?),
+            "--timeout" => o.timeout = val(a)?.parse().map_err(|_| "--timeout: not a number")?,
+            "--fuzz-time" => o.fuzz_time = val(a)?.parse().map_err(|_| "--fuzz-time: not a number")?,
+            "--all" => o.all = true,
+            "--kani-args" => o.kani_args = split(&val(a)?),
+            "--assist-args" => o.assist_args = split(&val(a)?),
+            "--fuzz-cmd" => o.fuzz_cmd = split(&val(a)?),
+            s if s.starts_with("--") => return Err(format!("unknown option {s}\n\n{USAGE}")),
+            _ => o.positional.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "kfuzz") {
+        args.remove(0); // invoked as `cargo kfuzz ...`
+    }
+    let result = match args.split_first() {
+        None => Err(USAGE.to_string()),
+        Some((cmd, rest)) => parse_opts(rest).and_then(|o| match cmd.as_str() {
+            "init" => init(&o),
+            "triage" => triage(&o),
+            "fuzz" => fuzz(&o),
+            "assist" => assist(&o),
+            "help" | "-h" | "--help" => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
+        }),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn state_dir(o: &Opts) -> PathBuf {
+    o.root.join(".kfuzz")
+}
+
+fn corpus_dir(o: &Opts, harness: &str) -> PathBuf {
+    o.root.join("fuzz").join("corpus").join(harness)
+}
+
+fn selected(o: &Opts) -> Result<Vec<discover::Harness>, String> {
+    let all = discover::find(&o.root)?;
+    if all.is_empty() {
+        return Err("no #[kfuzz::harness] functions found under src/".into());
+    }
+    Ok(match &o.harness {
+        Some(h) => all.into_iter().filter(|x| &x.name == h).collect(),
+        None => all,
+    })
+}
+
+// ---------------------------------------------------------------- init
+
+fn init(o: &Opts) -> Result<(), String> {
+    let manifest_path = o.root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let pkg = util::package_name(&manifest).ok_or("no [package] name in Cargo.toml")?;
+    let krate = pkg.replace('-', "_");
+    let harnesses = selected(o)?;
+
+    let fuzz = o.root.join("fuzz");
+    fs::create_dir_all(fuzz.join("fuzz_targets")).map_err(|e| e.to_string())?;
+
+    let mut toml = format!(
+        "# Generated by cargo-kfuzz. Regenerate with `cargo kfuzz init`.\n\
+         [package]\nname = \"{pkg}-fuzz\"\nversion = \"0.0.0\"\npublish = false\nedition = \"2021\"\n\n\
+         [package.metadata]\ncargo-fuzz = true\n\n\
+         [dependencies]\nlibfuzzer-sys = \"0.4\"\n{pkg} = {{ path = \"..\" }}\n{}\n\n\
+         [workspace]\nmembers = [\".\"]\n",
+        util::kfuzz_dep_line(&manifest)
+    );
+
+    for h in &harnesses {
+        let path = if h.module.is_empty() { format!("{krate}::{}", h.name) } else { format!("{krate}::{}::{}", h.module, h.name) };
+        let target = format!(
+            "#![no_main]\n\
+             // Generated by cargo-kfuzz from {file}.\n\
+             // Decodes the input in the same order as the harness's kani::any() calls,\n\
+             // so Kani's concrete-playback values replay unchanged.\n\
+             libfuzzer_sys::fuzz_target!(|data: &[u8]| {{\n    \
+                 let mut input = kfuzz::Input::new(data);\n    \
+                 {path}(&mut input);\n\
+             }});\n",
+            file = h.file.display()
+        );
+        fs::write(fuzz.join("fuzz_targets").join(format!("{}.rs", h.name)), target).map_err(|e| e.to_string())?;
+        fs::create_dir_all(corpus_dir(o, &h.name)).map_err(|e| e.to_string())?;
+        toml.push_str(&format!(
+            "\n[[bin]]\nname = \"{0}\"\npath = \"fuzz_targets/{0}.rs\"\ntest = false\ndoc = false\nbench = false\n",
+            h.name
+        ));
+        println!("  target {path}");
+    }
+    fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
+    println!("wrote {} fuzz target(s) to {}", harnesses.len(), fuzz.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------- triage
+
+fn triage(o: &Opts) -> Result<(), String> {
+    let harnesses = selected(o)?;
+    let state = state_dir(o);
+    fs::create_dir_all(state.join("targets")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(state.join("logs")).map_err(|e| e.to_string())?;
+
+    let mut rows = Vec::new();
+    for h in &harnesses {
+        eprint!("kani {:<28} ", h.name);
+        let run = kani::run(&o.root, &h.name, o.timeout, &o.kani_args)?;
+        fs::write(state.join("logs").join(format!("{}.log", h.name)), &run.raw).map_err(|e| e.to_string())?;
+        let verdict = triage::classify(&run);
+
+        // Every concrete input Kani produced is a valid, precondition-respecting
+        // starting point for the fuzzer.
+        let mut seeds = 0;
+        for pb in &run.playbacks {
+            if util::write_seed(&corpus_dir(o, &h.name), "kani", &pb.concat())? {
+                seeds += 1;
+            }
+        }
+        if let Verdict::Inconclusive { targets, .. } = &verdict {
+            let mut text = targets.join("\n");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            fs::write(state.join("targets").join(format!("{}.txt", h.name)), text).map_err(|e| e.to_string())?;
+        }
+        eprintln!("{:<15} seeds+{seeds}", verdict.label());
+        rows.push((h.name.clone(), verdict));
+    }
+
+    let tsv: String = rows.iter().map(|(n, v)| format!("{n}\t{}\t{}\n", v.label(), v.detail().replace('\t', " "))).collect();
+    fs::write(state.join("triage.tsv"), tsv).map_err(|e| e.to_string())?;
+
+    println!("\n{:<28} {:<15} detail", "harness", "verdict");
+    for (n, v) in &rows {
+        println!("{n:<28} {:<15} {}", v.label(), v.detail());
+    }
+    println!("\nlogs: {}/logs   targets: {}/targets", state.display(), state.display());
+    Ok(())
+}
+
+fn read_triage(o: &Opts) -> Result<Vec<(String, String)>, String> {
+    let path = state_dir(o).join("triage.tsv");
+    let text = fs::read_to_string(&path).map_err(|_| "no triage results yet; run `cargo kfuzz triage` first".to_string())?;
+    Ok(text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            Some((f.next()?.to_string(), f.next()?.to_string()))
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------- fuzz
+
+fn fuzz(o: &Opts) -> Result<(), String> {
+    let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
+    let mut crashed = Vec::new();
+    for (name, verdict) in read_triage(o)? {
+        if o.harness.as_ref().is_some_and(|h| h != &name) || (verdict == "proved" && !o.all) {
+            continue;
+        }
+        println!("fuzz {name} ({verdict}) for {}s", o.fuzz_time);
+        let status = Command::new(prog)
+            .args(base)
+            .args(["run", &name, "--", &format!("-max_total_time={}", o.fuzz_time)])
+            .current_dir(&o.root)
+            .status()
+            .map_err(|e| format!("could not run {}: {e}", o.fuzz_cmd.join(" ")))?;
+        if !status.success() {
+            crashed.push(name);
+        }
+    }
+    if crashed.is_empty() {
+        println!("no crashes");
+    } else {
+        println!("crashes in: {}  (inputs under fuzz/artifacts/<harness>/)", crashed.join(", "));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- assist
+
+/// Restores the edited source file even if Kani fails.
+struct Restore {
+    path: PathBuf,
+    original: String,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Err(e) = fs::write(&self.path, &self.original) {
+            eprintln!("error: could not restore {}: {e}; a backup is in .kfuzz/backup/", self.path.display());
+        }
+    }
+}
+
+const MARKER: &str = "kfuzz-assist: reached";
+
+fn assist(o: &Opts) -> Result<(), String> {
+    let [harness, loc] = o.positional.as_slice() else {
+        return Err(format!("assist needs <harness> <file:line>\n\n{USAGE}"));
+    };
+    let (file, line) = loc.rsplit_once(':').ok_or("expected <file:line>")?;
+    let line: usize = line.parse().map_err(|_| "line must be a number")?;
+    let path = o.root.join(file);
+    let original = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+
+    // Back up first, then splice `assert!(false)` before the target line. A failed
+    // assertion always gets a concrete-playback test, which is the input we want.
+    let backup = state_dir(o).join("backup");
+    fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
+    let name = Path::new(file).file_name().ok_or("bad file name")?;
+    fs::write(backup.join(name), &original).map_err(|e| e.to_string())?;
+
+    let mut lines: Vec<&str> = original.lines().collect();
+    if line == 0 || line > lines.len() {
+        return Err(format!("{file} has {} lines", lines.len()));
+    }
+    let target = lines[line - 1];
+    let indent = &target[..target.len() - target.trim_start().len()];
+    let probe = format!("{indent}assert!(false, \"{MARKER}\");");
+    lines.insert(line - 1, &probe);
+
+    let guard = Restore { path: path.clone(), original: original.clone() };
+    fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+
+    let mut args = o.kani_args.clone();
+    args.extend(o.assist_args.iter().cloned());
+    eprintln!("asking Kani for an input reaching {loc} ...");
+    let run = kani::run(&o.root, harness, o.timeout, &args);
+    drop(guard); // restore the source before anything else can fail
+    let run = run?;
+
+    let probe_check = run.checks.iter().find(|c| c.description.contains(MARKER));
+    match probe_check.map(|c| &c.status) {
+        Some(kani::Status::Failure) => {
+            let mut n = 0;
+            for pb in &run.playbacks {
+                if util::write_seed(&corpus_dir(o, harness), "assist", &pb.concat())? {
+                    n += 1;
+                }
+            }
+            println!("reached {loc}: added {n} seed(s) to fuzz/corpus/{harness}/");
+        }
+        _ if run.timed_out => println!("timed out; try a smaller --assist-args bound"),
+        Some(_) => println!(
+            "not reached within the assist bound ({}); NOT a proof of unreachability",
+            o.assist_args.join(" ")
+        ),
+        None => println!("probe check not found in Kani output; see the log with --kani-args or rerun manually"),
+    }
+    Ok(())
+}
