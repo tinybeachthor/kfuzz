@@ -85,8 +85,10 @@ concatenation of those vectors to the same values (unit-tested against Kani's
 documented playback format). So every input Kani produces, whether a
 counterexample or an assist hit, replays exactly in the fuzzer.
 
-**Triage rules.** A timeout makes the harness inconclusive, and the fuzzer gets
-the whole harness. A failed unwinding assertion, an `UNDETERMINED` check or an
+**Triage rules.** A timeout makes the harness inconclusive. Kani prints no
+results until it finishes, so the targets are the loops it was still unrolling
+when time ran out (read from its progress output). If it never got that far,
+the fuzzer gets the whole harness. A failed unwinding assertion, an `UNDETERMINED` check or an
 unsupported construct also makes it inconclusive, with that location as a
 target. Any other `FAILURE` is a counterexample. If everything passed, it's
 proved.

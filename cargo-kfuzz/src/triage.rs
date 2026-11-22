@@ -74,7 +74,12 @@ pub fn merge_rows(order: &[String], old: Vec<Row>, fresh: Vec<Row>) -> Vec<Row> 
 
 pub fn classify(run: &Run) -> Verdict {
     if run.timed_out {
-        return Verdict::Inconclusive { reason: "timeout".into(), targets: vec![] };
+        // No checks exist yet; the loops Kani was still unrolling are what to fuzz.
+        // Empty means it never got that far (compiling, or no loops): fuzz the whole harness.
+        let mut targets = run.loops.clone();
+        targets.sort();
+        targets.dedup();
+        return Verdict::Inconclusive { reason: "timeout".into(), targets };
     }
     if run.checks.is_empty() {
         let reason = if run.exit_ok { "no checks reported" } else { "kani failed before verification (build error?)" };
@@ -114,7 +119,7 @@ mod tests {
     use crate::kani::{parse_checks, Check};
 
     fn run_with(checks: Vec<Check>, timed_out: bool, exit_ok: bool) -> Run {
-        Run { timed_out, exit_ok, checks, playbacks: vec![], raw: String::new() }
+        Run { timed_out, exit_ok, checks, playbacks: vec![], loops: vec![], raw: String::new() }
     }
 
     fn check(name: &str, status: Status, desc: &str) -> Check {
@@ -172,5 +177,20 @@ mod tests {
 
         let slow = run_with(parse_checks(""), true, false);
         assert_eq!(classify(&slow).label(), "inconclusive");
+    }
+
+    #[test]
+    fn timeout_targets_the_loops_kani_was_unrolling() {
+        let mut slow = run_with(vec![], true, false);
+        // Nothing unrolled yet: no locations, fuzz the whole harness.
+        assert_eq!(classify(&slow), Verdict::Inconclusive { reason: "timeout".into(), targets: vec![] });
+
+        slow.loops = vec!["src/lib.rs:44".into(), "src/lib.rs:42".into(), "src/lib.rs:44".into()];
+        let v = classify(&slow);
+        assert_eq!(
+            v,
+            Verdict::Inconclusive { reason: "timeout".into(), targets: vec!["src/lib.rs:42".into(), "src/lib.rs:44".into()] }
+        );
+        assert_eq!(v.detail(), "timeout: src/lib.rs:42, src/lib.rs:44");
     }
 }

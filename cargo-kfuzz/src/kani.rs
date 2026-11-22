@@ -149,6 +149,11 @@ pub struct Run {
     pub checks: Vec<Check>,
     /// One entry per playback test; each is the byte vectors of its `any()` calls.
     pub playbacks: Vec<Vec<Vec<u8>>>,
+    /// `file:line` of the loops CBMC was unrolling, relative to `--root`. Kani only
+    /// prints its `Check N:` results at the end, so a run killed by the timeout has no
+    /// checks; these progress lines are the only locations it leaves, and they point
+    /// at the code that made the proof expensive.
+    pub loops: Vec<String>,
     pub raw: String,
 }
 
@@ -168,18 +173,55 @@ pub fn run(root: &Path, harness: &str, timeout_secs: u64, kani_args: &[String]) 
 
     let raw = out.output;
     let mut checks = parse_checks(&raw);
+    let mut loops = parse_unwound_loops(&raw);
     if let Some(rebase) = Rebase::detect(root) {
         for c in &mut checks {
             c.location = c.location.take().map(|l| rebase.location(&l));
         }
+        for l in &mut loops {
+            *l = rebase.location(l);
+        }
+        loops.sort();
+        loops.dedup();
     }
     Ok(Run {
         timed_out: out.timed_out,
         exit_ok: out.success,
         checks,
         playbacks: parse_playbacks(&raw),
+        loops,
         raw,
     })
+}
+
+/// Reads CBMC's unrolling progress:
+///
+/// ```text
+/// Unwinding loop <id> iteration 168 file demo/src/lib.rs line 44 column 9 function f thread 0
+/// Not unwinding loop <id> iteration 257 file demo/src/lib.rs line 44 column 9 function f thread 0
+/// ```
+///
+/// Returns the distinct `file:line` pairs, as Kani printed them (workspace-relative).
+/// Locations outside the workspace (std, dependencies: absolute or `<builtin..>`) and
+/// compiler-generated ones (`line 0`) are skipped: they aren't places to aim a fuzzer.
+pub fn parse_unwound_loops(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if !(line.starts_with("Unwinding loop ") || line.starts_with("Not unwinding loop ")) {
+            continue;
+        }
+        let Some((_, rest)) = line.split_once(" file ") else { continue };
+        let mut words = rest.split_whitespace();
+        let (Some(file), Some("line"), Some(n)) = (words.next(), words.next(), words.next()) else { continue };
+        if n.parse::<u32>().map_or(true, |n| n == 0) || file.starts_with('/') || file.starts_with('<') {
+            continue;
+        }
+        let loc = format!("{file}:{n}");
+        if !out.contains(&loc) {
+            out.push(loc);
+        }
+    }
+    out
 }
 
 pub fn parse_checks(raw: &str) -> Vec<Check> {
@@ -315,6 +357,23 @@ VERIFICATION:- FAILED
         let top = Rebase::detect(&ws).unwrap();
         assert_eq!(top.location("a/src/lib.rs:1:1"), "a/src/lib.rs:1:1");
         fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn parses_unwinding_progress() {
+        let raw = "\
+Starting Bounded Model Checking
+Unwinding loop _RNCNC_demo.0 iteration 1 file demo/src/lib.rs line 42 column 5 function f::{closure#1} thread 0
+aborting path on assume(false) at file demo/src/lib.rs line 0 column 0 function f::{closure#1} thread 0
+Unwinding loop _RNCNC_demo.1 iteration 7 file demo/src/lib.rs line 44 column 9 function f::{closure#1} thread 0
+Unwinding loop _RNCNC_demo.1 iteration 8 file demo/src/lib.rs line 44 column 9 function f::{closure#1} thread 0
+Not unwinding loop _RNCNC_demo.1 iteration 257 file demo/src/lib.rs line 44 column 9 function f::{closure#1} thread 0
+Unwinding loop _x.0 iteration 3 file /rustc/abc/library/core/src/iter.rs line 10 column 1 function g thread 0
+Unwinding loop _y.0 iteration 3 file <builtin-library-memcpy> line 2 column 1 function h thread 0
+Unwinding loop garbled line
+";
+        assert_eq!(parse_unwound_loops(raw), vec!["demo/src/lib.rs:42", "demo/src/lib.rs:44"]);
+        assert!(parse_unwound_loops("").is_empty());
     }
 
     #[test]
