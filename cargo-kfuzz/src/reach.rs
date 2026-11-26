@@ -185,9 +185,15 @@ pub fn measure(root: &Path, fuzz_cmd: &[String], harness: &str, scratch: &Path) 
         return unavailable(format!("built fuzz binary for {harness} not found under fuzz/target"));
     };
 
+    // A crashing replay makes libFuzzer write `crash-<hash>` into its artifact
+    // prefix, which defaults to the current directory: send those to the scratch dir.
+    let artifacts = scratch.join("artifacts");
+    fs::create_dir_all(&artifacts).map_err(|e| e.to_string())?;
+    let prefix = format!("-artifact_prefix={}/", artifacts.display());
+
     // Everything at once if it all passes; otherwise one input at a time.
     let mut all = Command::new(&replay);
-    all.arg("-runs=0").arg(&corpus);
+    all.arg(&prefix).arg("-runs=0").arg(&corpus);
     let (good_dir, crashing) = if proc::run(all, TOOL_TIMEOUT, GRACE).map_err(interrupted)?.success {
         (corpus.clone(), 0)
     } else {
@@ -197,7 +203,7 @@ pub fn measure(root: &Path, fuzz_cmd: &[String], harness: &str, scratch: &Path) 
         let mut crashing = 0;
         for f in &inputs {
             let mut one = Command::new(&replay);
-            one.arg(f);
+            one.arg(&prefix).arg(f);
             if proc::run(one, REPLAY_TIMEOUT, Duration::from_secs(1)).map_err(interrupted)?.success {
                 fs::copy(f, good.join(f.file_name().ok_or("bad corpus file name")?)).map_err(|e| e.to_string())?;
             } else {
