@@ -179,6 +179,9 @@ pub fn run(mut cmd: Command, timeout: Duration, grace: Duration) -> Result<Outco
     let start = Instant::now();
     let mut status: Option<ExitStatus> = None;
     let (mut timed_out, mut interrupted) = (false, false);
+    // Back off from 1 ms to 50 ms: short commands (replaying one fuzz input) return
+    // promptly, long ones (Kani) aren't polled hard.
+    let mut nap = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(s)) => {
@@ -196,7 +199,8 @@ pub fn run(mut cmd: Command, timeout: Duration, grace: Duration) -> Result<Outco
             timed_out = true;
             break;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(50));
     }
     stop_group(&mut child, &mut status, pgid, grace);
 

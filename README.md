@@ -51,7 +51,8 @@ cargo install --path cargo-kfuzz
 cd your-crate
 cargo kfuzz init                          # generates fuzz/ (cargo-fuzz layout)
 cargo kfuzz triage --timeout 60           # Kani per harness → verdicts, seeds, targets
-cargo kfuzz fuzz --fuzz-time 300          # fuzz everything not proved
+cargo kfuzz fuzz --fuzz-time 300          # fuzz everything not proved, then report which
+                                          # triage targets the corpus reaches
 cargo kfuzz assist check_rle src/lib.rs:44   # solver-assisted seed for a stuck line
 ```
 
@@ -102,6 +103,18 @@ not a proof of unreachability. A reachability query like this is much cheaper
 than the full proof, which is what makes the per-function solver useful even
 where proofs time out.
 
+**Targets and reachability.** `fuzz` reads `.kfuzz/targets/<h>.txt`, prints the
+targets, and after fuzzing replays the corpus with source coverage to see which
+target lines ever execute. A line no input reaches is reported as `NOT reached`
+with the exact `assist` command for it; the results are also saved to
+`.kfuzz/reach/<h>.tsv`. libFuzzer writes no coverage profile for a run that
+crashes, so corpus inputs that crash the harness (Kani counterexample seeds,
+`assist` seeds that reach a bug) are left out of the measurement and counted in
+the report. This needs the LLVM tools (`rustup component add llvm-tools-preview
+--toolchain nightly`); without them the check is skipped with a message.
+`--no-reach` turns it off. `triage` deletes a harness's targets file whenever its
+new verdict isn't inconclusive, so a stale file is never read.
+
 ## Status
 
 | piece | state |
@@ -115,8 +128,8 @@ where proofs time out.
 ## Known limitations (v0)
 
 - **"Directed" is coarse.** v0 restricts fuzzing to unproven harnesses and seeds
-  it with solver inputs. libFuzzer doesn't schedule toward `targets.txt` yet
-  (see roadmap).
+  it with solver inputs. libFuzzer isn't steered toward `targets.txt`: `fuzz`
+  only measures afterwards whether the corpus reached them (see roadmap).
 - **Contracts:** free functions only (no `self`). Parameters must be plain
   identifiers. `ensures` may mention parameters only if they are `Copy` or
   references. `old(..)` isn't supported at runtime yet. `async` and `const`
@@ -146,7 +159,9 @@ where proofs time out.
 2. **Automatic assist.** Periodically export corpus coverage (`cargo fuzz
    coverage` + `llvm-cov export`). Find target-function lines that are never
    hit but have a predecessor that is hit, and run `assist` on each. That
-   closes the solver↔fuzzer loop without manual line picking.
+   closes the solver↔fuzzer loop without manual line picking. The measuring
+   half exists now (`fuzz` reports which target lines the corpus never reaches);
+   what's left is the predecessor analysis and running `assist` automatically.
 3. **Contracts:** `old(..)` (evaluate before the call), methods, bounded
    `Vec`/`String` via a length-prefixed `Arbitrary` that matches
    `kani::vec::any_vec`.

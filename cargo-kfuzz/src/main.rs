@@ -11,6 +11,7 @@
 mod discover;
 mod kani;
 mod proc;
+mod reach;
 mod triage;
 mod util;
 
@@ -31,6 +32,7 @@ options:
   --timeout SECS        Kani budget per harness (default: 60)
   --fuzz-time SECS      fuzzing budget per harness (default: 300)
   --all                 fuzz proved harnesses too
+  --no-reach            skip checking which triage targets the corpus reaches
   --kani-args \"...\"     replace the default Kani arguments
   --assist-args \"...\"   replace the extra arguments used for assist queries
   --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")";
@@ -47,6 +49,7 @@ struct Opts {
     timeout: u64,
     fuzz_time: u64,
     all: bool,
+    no_reach: bool,
     kani_args: Vec<String>,
     assist_args: Vec<String>,
     fuzz_cmd: Vec<String>,
@@ -64,6 +67,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         timeout: 60,
         fuzz_time: 300,
         all: false,
+        no_reach: false,
         kani_args: split(DEFAULT_KANI_ARGS),
         assist_args: split(DEFAULT_ASSIST_ARGS),
         fuzz_cmd: split("cargo +nightly fuzz"),
@@ -78,6 +82,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--timeout" => o.timeout = val(a)?.parse().map_err(|_| "--timeout: not a number")?,
             "--fuzz-time" => o.fuzz_time = val(a)?.parse().map_err(|_| "--fuzz-time: not a number")?,
             "--all" => o.all = true,
+            "--no-reach" => o.no_reach = true,
             "--kani-args" => o.kani_args = split(&val(a)?),
             "--assist-args" => o.assist_args = split(&val(a)?),
             "--fuzz-cmd" => o.fuzz_cmd = split(&val(a)?),
@@ -119,6 +124,10 @@ fn state_dir(o: &Opts) -> PathBuf {
 
 fn corpus_dir(o: &Opts, harness: &str) -> PathBuf {
     o.root.join("fuzz").join("corpus").join(harness)
+}
+
+fn targets_path(o: &Opts, harness: &str) -> PathBuf {
+    state_dir(o).join("targets").join(format!("{harness}.txt"))
 }
 
 fn selected(o: &Opts) -> Result<Vec<discover::Harness>, String> {
@@ -206,12 +215,17 @@ fn triage(o: &Opts) -> Result<(), String> {
                 seeds += 1;
             }
         }
+        let targets_file = targets_path(o, &h.name);
         if let Verdict::Inconclusive { targets, .. } = &verdict {
             let mut text = targets.join("\n");
             if !text.is_empty() {
                 text.push('\n');
             }
-            fs::write(state.join("targets").join(format!("{}.txt", h.name)), text).map_err(|e| e.to_string())?;
+            fs::write(&targets_file, text).map_err(|e| e.to_string())?;
+        } else {
+            // `fuzz` reads this file, so a harness that is now proved (or has a
+            // counterexample) must not keep targets from an earlier inconclusive run.
+            let _ = fs::remove_file(&targets_file);
         }
         eprintln!("{:<15} seeds+{seeds}", verdict.label());
         fresh.push(triage::Row::new(&h.name, &verdict));
@@ -260,7 +274,12 @@ fn fuzz(o: &Opts) -> Result<(), String> {
         if o.harness.as_ref().is_some_and(|h| h != &name) || (verdict == "proved" && !o.all) {
             continue;
         }
+        let (targets, unlocated) = read_targets(o, &name);
         println!("fuzz {name} ({verdict}) for {}s", o.fuzz_time);
+        if !targets.is_empty() {
+            let list: Vec<String> = targets.iter().map(|t| t.label()).collect();
+            println!("  triage targets: {}", list.join(", "));
+        }
         let status = Command::new(prog)
             .args(base)
             .args(["run", &name, "--", &format!("-max_total_time={}", o.fuzz_time)])
@@ -268,13 +287,65 @@ fn fuzz(o: &Opts) -> Result<(), String> {
             .status()
             .map_err(|e| format!("could not run {}: {e}", o.fuzz_cmd.join(" ")))?;
         if !status.success() {
-            crashed.push(name);
+            crashed.push(name.clone());
+        }
+        if !o.no_reach {
+            report_reach(o, &name, &targets, unlocated)?;
         }
     }
     if crashed.is_empty() {
         println!("no crashes");
     } else {
         println!("crashes in: {}  (inputs under fuzz/artifacts/<harness>/)", crashed.join(", "));
+    }
+    Ok(())
+}
+
+/// The locations `triage` recorded for a harness (empty if none, or never triaged
+/// as inconclusive), and how many entries had no usable `file:line`.
+fn read_targets(o: &Opts, harness: &str) -> (Vec<reach::Target>, usize) {
+    fs::read_to_string(targets_path(o, harness)).map(|t| reach::parse_targets(&t)).unwrap_or_default()
+}
+
+/// After fuzzing: which target lines does the corpus now reach? Unreached ones are
+/// what `assist` is for, so print the command. Problems here never fail the run.
+fn report_reach(o: &Opts, harness: &str, targets: &[reach::Target], unlocated: usize) -> Result<(), String> {
+    if unlocated > 0 {
+        println!("  ({unlocated} triage target(s) have no source line and are ignored)");
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let scratch = state_dir(o).join("reach").join(harness);
+    fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    println!("  checking which of the {} target line(s) the corpus reaches ...", targets.len());
+    let m = match reach::measure(&o.root, &o.fuzz_cmd, harness, &scratch)? {
+        reach::Measure::Done(m) => m,
+        reach::Measure::Unavailable(why) => {
+            println!("  reach check skipped: {why}");
+            return Ok(());
+        }
+    };
+
+    let results = reach::check(&o.root, targets, &m.lcov);
+    let mut tsv = String::new();
+    for (t, r) in &results {
+        let hits = if let reach::Reach::Hit(n) = r { *n } else { 0 };
+        tsv.push_str(&format!("{}\t{}\t{hits}\n", t.label(), r.label()));
+        match r {
+            reach::Reach::Hit(n) => println!("    {:<28} reached ({n} hits)", t.label()),
+            reach::Reach::Missed => {
+                println!("    {:<28} NOT reached   -> cargo kfuzz assist {harness} {}", t.label(), t.label())
+            }
+            reach::Reach::NoData => println!("    {:<28} no line data (blank, comment, or not compiled in)", t.label()),
+        }
+    }
+    fs::write(scratch.parent().unwrap_or(&scratch).join(format!("{harness}.tsv")), tsv).map_err(|e| e.to_string())?;
+    if m.crashing > 0 {
+        println!(
+            "    note: {} of {} corpus inputs crash the harness and are not counted; a line only they reach shows as NOT reached",
+            m.crashing, m.corpus
+        );
     }
     Ok(())
 }
