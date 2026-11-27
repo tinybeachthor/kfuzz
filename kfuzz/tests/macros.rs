@@ -112,7 +112,7 @@ fn unsafe_fn_contracts_keep_their_unsafety() {
     assert!(!__kfuzz_pre_read(std::ptr::null()));
 }
 
-#[kfuzz::contract(requires(x == x), ensures(|r: &T| *r == x))]
+#[kfuzz::contract(requires(std::mem::size_of::<T>() > 0), ensures(|r: &T| *r == x))]
 fn same<T: Copy + PartialEq>(x: T) -> T {
     x
 }
