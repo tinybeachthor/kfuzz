@@ -53,17 +53,16 @@ cargo kfuzz init                          # generates fuzz/ (cargo-fuzz layout)
 cargo kfuzz triage --timeout 60           # Kani per harness → verdicts, seeds, targets
 cargo kfuzz fuzz --fuzz-time 300          # fuzz everything not proved, then report which
                                           # triage targets the corpus reaches
-cargo kfuzz assist check_rle src/lib.rs:44   # solver-assisted seed for a stuck line
+cargo kfuzz assist check_rle src/lib.rs:49   # solver-assisted seed for a stuck line
 ```
 
-Triage on the demo should come out roughly like this (expected, not yet run
-against real Kani):
+Triage on the demo gives this (Kani 0.67.0):
 
 | harness | verdict | why |
 |---|---|---|
-| `check_midpoint` | proved | arithmetic only |
+| `check_midpoint` | proved | arithmetic only (about a minute) |
 | `check_header` | counterexample | the bug hides behind a 32-bit magic value, which is hard for blind mutation but instant for the solver. The playback input becomes a seed. |
-| `check_rle` | inconclusive (timeout) | 16 × 255 unwinding is expensive, but the bug is shallow for a fuzzer |
+| `check_rle` | inconclusive (timeout) | 16 × 255 unwinding is expensive, but the bug is shallow for a fuzzer. Targets: the two loops Kani was still unrolling (`src/lib.rs:42`, `:44`). |
 
 ## How the pieces fit
 
@@ -117,13 +116,17 @@ new verdict isn't inconclusive, so a stale file is never read.
 
 ## Status
 
+Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
+`rustc 1.102.0-nightly (2026-11-19)`.
+
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | compiles warning-free, 6 unit tests pass (Kani output parsing, triage rules, discovery, manifest handling). `init` verified on the demo. |
-| `kfuzz` runtime | compiles, 3 unit tests pass (playback layout decoding) |
-| demo functions | bugs confirmed with a plain build: header gives `Some(68) > 64`, RLE panics at index 512 |
-| `kfuzz-macros` | **not compiled yet.** The sandbox had no network to fetch `syn`/`quote`. Expect small fixes on the first `cargo build`. |
-| real Kani / cargo-fuzz runs | **not run.** Check `DEFAULT_KANI_ARGS` and `DEFAULT_ASSIST_ARGS` in `main.rs` against your Kani version; unstable flag names have changed between releases. |
+| `cargo-kfuzz` | 23 unit tests pass and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond unit tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. |
+| `kfuzz` runtime | 3 unit tests (playback layout decoding). Seed transfer is verified end to end for `[u8; N]` inputs: Kani's counterexample for `check_header` and the `assist` seed for `check_rle` crash their fuzz targets when replayed from the corpus. The layout for tuples, `Option`, `bool` and `char` is still assumed, not checked against real playback output. |
+| `kfuzz-macros` | compiles (syn 2) and expands correctly under both `cfg(kani)` and normal builds, as the demo shows. No unit tests of its own. |
+| Kani flags and parser | `DEFAULT_KANI_ARGS` and `DEFAULT_ASSIST_ARGS` work unchanged on 0.67.0, and a command-line `--unwind` does override `#[kani::unwind]`. The parser handles check records, concrete playback and unwinding progress. Unstable flag names do change between Kani releases, so recheck after upgrading. |
+| demo | all three verdicts match the table above. The fuzzer finds the RLE panic within seconds; `assist` reaches `src/lib.rs:49` (inside the inner loop) in about 90 s. |
+| not verified | Linux (only macOS was tried); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); running harnesses in parallel (they run one at a time); a large codebase. Kani took about a minute even on the trivial demo harnesses, so per-harness cost is the main open question. |
 
 ## Known limitations (v0)
 
