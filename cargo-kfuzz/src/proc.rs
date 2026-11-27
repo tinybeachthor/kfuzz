@@ -10,7 +10,8 @@
 //! Ctrl-C goes to the *foreground* group, which no longer contains the child, so
 //! SIGINT/SIGTERM/SIGHUP are caught here, the child group is stopped, and the
 //! caller gets `RunError::Interrupted` and can unwind normally (for example, so
-//! `assist` restores the source file it edited).
+//! `assist` restores the source file it edited). Any number of runs may be in
+//! flight at once (parallel fuzzing); they share one set of handlers.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -34,37 +35,55 @@ const SIGTERM: i32 = 15;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 
-/// Set by the signal handler, polled by the wait loop. One run at a time: kfuzz
-/// verifies harnesses sequentially.
+/// Set by the signal handler, polled by every wait loop. Sticky: once a signal has
+/// arrived it stays set until the last active run has ended, so all concurrent runs
+/// see the same interrupt, and runs started during it stop at once.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: i32) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Catches SIGINT/SIGTERM/SIGHUP for the duration of a run, then restores the
-/// previous handlers. A signal the parent had deliberately ignored stays ignored.
-struct SignalGuard([(i32, usize); 3]);
+/// Handlers are shared by all runs in flight: installed by the first, restored by
+/// the last. (Restoring them when *any* run ended would leave the others running
+/// with the default action, so a Ctrl-C would kill us and orphan their children.)
+struct Handlers {
+    users: usize,
+    prev: [(i32, usize); 3],
+}
+
+static HANDLERS: Mutex<Handlers> = Mutex::new(Handlers { users: 0, prev: [(SIGINT, SIG_DFL), (SIGTERM, SIG_DFL), (SIGHUP, SIG_DFL)] });
+
+/// Catches SIGINT/SIGTERM/SIGHUP while at least one run is active, then restores
+/// the previous handlers. A signal the parent had deliberately ignored stays ignored.
+struct SignalGuard;
 
 impl SignalGuard {
     fn install() -> Self {
-        INTERRUPTED.store(false, Ordering::SeqCst);
-        let handler = on_signal as extern "C" fn(i32) as usize;
-        let mut prev = [(SIGINT, SIG_DFL), (SIGTERM, SIG_DFL), (SIGHUP, SIG_DFL)];
-        for (sig, old) in prev.iter_mut() {
-            *old = unsafe { signal(*sig, handler) };
-            if *old == SIG_IGN {
-                unsafe { signal(*sig, SIG_IGN) };
+        let mut h = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        if h.users == 0 {
+            INTERRUPTED.store(false, Ordering::SeqCst);
+            let handler = on_signal as extern "C" fn(i32) as usize;
+            for (sig, old) in h.prev.iter_mut() {
+                *old = unsafe { signal(*sig, handler) };
+                if *old == SIG_IGN {
+                    unsafe { signal(*sig, SIG_IGN) };
+                }
             }
         }
-        Self(prev)
+        h.users += 1;
+        Self
     }
 }
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
-        for (sig, old) in self.0 {
-            unsafe { signal(sig, old) };
+        let mut h = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        h.users -= 1;
+        if h.users == 0 {
+            for (sig, old) in h.prev {
+                unsafe { signal(sig, old) };
+            }
         }
     }
 }
@@ -300,6 +319,31 @@ mod tests {
         assert!(out.success && !out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(10), "waited for the orphan");
         assert!(gone(read_pid(&file)), "orphan survived a normal exit");
+    }
+
+    #[test]
+    fn concurrent_runs_share_the_handlers_and_all_see_an_interrupt() {
+        let _l = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (f1, f2) = (pid_file("conc-1"), pid_file("conc-2"));
+        let long = |f: &PathBuf| format!("sleep 300 & echo $! > {}; wait", f.display());
+        let (s1, s2) = (long(&f1), long(&f2));
+
+        // A short run ends while two long ones are still going. If it restored the
+        // default SIGTERM action on its way out, the signal below would kill this
+        // whole test process instead of being caught.
+        let short = thread::spawn(|| run(sh("sleep 0.3"), T, GRACE));
+        let a = thread::spawn(move || run(sh(&s1), T, GRACE));
+        let b = thread::spawn(move || run(sh(&s2), T, GRACE));
+        assert!(short.join().unwrap().unwrap().success);
+        thread::sleep(Duration::from_millis(300));
+        unsafe { kill(std::process::id() as i32, SIGTERM) };
+
+        assert!(matches!(a.join().unwrap(), Err(RunError::Interrupted)));
+        assert!(matches!(b.join().unwrap(), Err(RunError::Interrupted)));
+        assert!(gone(read_pid(&f1)) && gone(read_pid(&f2)), "a grandchild survived");
+
+        // Everything has ended, so the next run starts clean (the flag was reset).
+        assert!(run(sh("exit 0"), T, GRACE).unwrap().success);
     }
 
     #[test]

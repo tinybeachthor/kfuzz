@@ -9,6 +9,7 @@
 //!                                         can't, and add it to the corpus
 
 mod discover;
+mod fuzzout;
 mod kani;
 mod proc;
 mod reach;
@@ -18,6 +19,9 @@ mod util;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use triage::Verdict;
 
@@ -31,6 +35,8 @@ options:
   --harness NAME        only this harness (triage, fuzz)
   --timeout SECS        Kani budget per harness (default: 60)
   --fuzz-time SECS      fuzzing budget per harness (default: 300)
+  -j, --jobs N          harnesses to fuzz at once (default: number of CPUs;
+                        1 = one at a time, with live fuzzer output)
   --all                 fuzz proved harnesses too
   --no-reach            skip checking which triage targets the corpus reaches
   --kani-args \"...\"     replace the default Kani arguments
@@ -48,6 +54,7 @@ struct Opts {
     harness: Option<String>,
     timeout: u64,
     fuzz_time: u64,
+    jobs: Option<usize>,
     all: bool,
     no_reach: bool,
     kani_args: Vec<String>,
@@ -66,6 +73,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         harness: None,
         timeout: 60,
         fuzz_time: 300,
+        jobs: None,
         all: false,
         no_reach: false,
         kani_args: split(DEFAULT_KANI_ARGS),
@@ -81,6 +89,13 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--harness" => o.harness = Some(val(a)?),
             "--timeout" => o.timeout = val(a)?.parse().map_err(|_| "--timeout: not a number")?,
             "--fuzz-time" => o.fuzz_time = val(a)?.parse().map_err(|_| "--fuzz-time: not a number")?,
+            "-j" | "--jobs" => {
+                let n: usize = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?;
+                if n == 0 {
+                    return Err(format!("{a}: must be at least 1"));
+                }
+                o.jobs = Some(n);
+            }
             "--all" => o.all = true,
             "--no-reach" => o.no_reach = true,
             "--kani-args" => o.kani_args = split(&val(a)?),
@@ -261,44 +276,184 @@ fn read_triage(o: &Opts) -> Result<Vec<(String, String)>, String> {
 
 // ---------------------------------------------------------------- fuzz
 
+/// One harness to fuzz, with what `triage` recorded for it.
+struct FuzzJob {
+    name: String,
+    verdict: String,
+    targets: Vec<reach::Target>,
+    unlocated: usize,
+}
+
+#[derive(Default)]
+struct Findings {
+    crashed: Vec<String>,
+    /// Fuzz commands that failed without finding anything (build error, missing tool).
+    failed: Vec<String>,
+}
+
+/// Added to `--fuzz-time` as the runner's own safety timeout, to cover building the target.
+const BUILD_SLACK: u64 = 1200;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn fuzz(o: &Opts) -> Result<(), String> {
-    let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
-    let mut crashed = Vec::new();
+    if o.fuzz_cmd.is_empty() {
+        return Err("--fuzz-cmd is empty".into());
+    }
     let results = read_triage(o)?;
     if let Some(h) = &o.harness {
         if !results.iter().any(|(n, _)| n == h) {
             return Err(format!("no triage result for `{h}`; run `cargo kfuzz triage --harness {h}` first"));
         }
     }
-    for (name, verdict) in results {
-        if o.harness.as_ref().is_some_and(|h| h != &name) || (verdict == "proved" && !o.all) {
-            continue;
-        }
-        let (targets, unlocated) = read_targets(o, &name);
-        println!("fuzz {name} ({verdict}) for {}s", o.fuzz_time);
-        if !targets.is_empty() {
-            let list: Vec<String> = targets.iter().map(|t| t.label()).collect();
+    let jobs: Vec<FuzzJob> = results
+        .into_iter()
+        .filter(|(name, verdict)| !(o.harness.as_ref().is_some_and(|h| h != name) || (verdict == "proved" && !o.all)))
+        .map(|(name, verdict)| {
+            let (targets, unlocated) = read_targets(o, &name);
+            FuzzJob { name, verdict, targets, unlocated }
+        })
+        .collect();
+
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = o.jobs.unwrap_or(cpus).clamp(1, jobs.len().max(1));
+    let found = if workers == 1 { fuzz_sequential(o, &jobs)? } else { fuzz_parallel(o, &jobs, workers)? };
+
+    if found.crashed.is_empty() && found.failed.is_empty() {
+        println!("no crashes");
+    }
+    if !found.crashed.is_empty() {
+        println!("crashes in: {}  (inputs under fuzz/artifacts/<harness>/)", found.crashed.join(", "));
+    }
+    if !found.failed.is_empty() {
+        println!("could not run: {}  (see .kfuzz/logs/fuzz-<harness>.log)", found.failed.join(", "));
+    }
+    Ok(())
+}
+
+/// One harness at a time, with the fuzzer's own output live on the terminal.
+fn fuzz_sequential(o: &Opts, jobs: &[FuzzJob]) -> Result<Findings, String> {
+    let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
+    let mut found = Findings::default();
+    for job in jobs {
+        println!("fuzz {} ({}) for {}s", job.name, job.verdict, o.fuzz_time);
+        if !job.targets.is_empty() {
+            let list: Vec<String> = job.targets.iter().map(|t| t.label()).collect();
             println!("  triage targets: {}", list.join(", "));
         }
         let status = Command::new(prog)
             .args(base)
-            .args(["run", &name, "--", &format!("-max_total_time={}", o.fuzz_time)])
+            .args(["run", &job.name, "--", &format!("-max_total_time={}", o.fuzz_time)])
             .current_dir(&o.root)
             .status()
             .map_err(|e| format!("could not run {}: {e}", o.fuzz_cmd.join(" ")))?;
         if !status.success() {
-            crashed.push(name.clone());
+            found.crashed.push(job.name.clone());
         }
         if !o.no_reach {
-            report_reach(o, &name, &targets, unlocated)?;
+            report_reach(o, &job.name, &job.targets, job.unlocated, &mut |l| println!("{l}"))?;
         }
     }
-    if crashed.is_empty() {
-        println!("no crashes");
-    } else {
-        println!("crashes in: {}  (inputs under fuzz/artifacts/<harness>/)", crashed.join(", "));
+    Ok(found)
+}
+
+/// Several harnesses at once. Each fuzzer is its own process group under `proc::run`
+/// (so an interrupt stops them all), its output goes to `.kfuzz/logs/fuzz-<h>.log`,
+/// and a short summary block is printed as each one finishes.
+fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings, String> {
+    let rounds = jobs.len().div_ceil(workers) as u64;
+    println!(
+        "fuzzing {} harness(es), {workers} at a time, {}s each (about {}s in all); raw output in {}/logs/fuzz-<harness>.log",
+        jobs.len(),
+        o.fuzz_time,
+        rounds * o.fuzz_time,
+        state_dir(o).display()
+    );
+    fs::create_dir_all(state_dir(o).join("logs")).map_err(|e| e.to_string())?;
+
+    let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let print = Mutex::new(());
+    let kinds: Mutex<Vec<Option<fuzzout::Kind>>> = Mutex::new(vec![None; jobs.len()]);
+    let error: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(job) = jobs.get(i) else { break };
+                    {
+                        let _p = lock(&print);
+                        println!("start  {} ({})", job.name, job.verdict);
+                        if !job.targets.is_empty() {
+                            let list: Vec<String> = job.targets.iter().map(|t| t.label()).collect();
+                            println!("         triage targets: {}", list.join(", "));
+                        }
+                    }
+                    let started = Instant::now();
+                    match fuzz_one(o, job) {
+                        Ok((kind, lines)) => {
+                            lock(&kinds)[i] = Some(kind);
+                            let n = finished.fetch_add(1, Ordering::SeqCst) + 1;
+                            // One block per harness, so concurrent finishes don't interleave.
+                            let _p = lock(&print);
+                            println!("[{n}/{}] {}: {} ({}s)", jobs.len(), job.name, kind.label(), started.elapsed().as_secs());
+                            for l in lines {
+                                println!("    {l}");
+                            }
+                        }
+                        Err(e) => {
+                            stop.store(true, Ordering::SeqCst);
+                            lock(&error).get_or_insert(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = lock(&error).take() {
+        return Err(e);
     }
-    Ok(())
+    let mut found = Findings::default();
+    for (job, kind) in jobs.iter().zip(lock(&kinds).iter()) {
+        match kind {
+            Some(fuzzout::Kind::Crash) => found.crashed.push(job.name.clone()),
+            Some(fuzzout::Kind::Failed) => found.failed.push(job.name.clone()),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Runs and summarizes one harness. `Err` is fatal (interrupted, or the fuzz
+/// command couldn't be started); a crash is a normal result.
+fn fuzz_one(o: &Opts, job: &FuzzJob) -> Result<(fuzzout::Kind, Vec<String>), String> {
+    let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
+    let mut cmd = Command::new(prog);
+    cmd.args(base).args(["run", &job.name, "--", &format!("-max_total_time={}", o.fuzz_time)]).current_dir(&o.root);
+    let out = proc::run(cmd, Duration::from_secs(o.fuzz_time + BUILD_SLACK), Duration::from_secs(10)).map_err(|e| match e {
+        proc::RunError::Spawn(e) => format!("could not run {}: {e}", o.fuzz_cmd.join(" ")),
+        proc::RunError::Interrupted => e.to_string(),
+    })?;
+
+    let log = state_dir(o).join("logs").join(format!("fuzz-{}.log", job.name));
+    fs::write(&log, &out.output).map_err(|e| format!("write {}: {e}", log.display()))?;
+    let kind = fuzzout::classify(out.success, out.timed_out, &out.output);
+    let mut lines: Vec<String> = Vec::new();
+    if out.timed_out {
+        lines.push(format!("killed: no result within {}s (--fuzz-time plus a safety margin for building)", o.fuzz_time + BUILD_SLACK));
+    }
+    lines.extend(fuzzout::summarize(kind, &out.output));
+    lines.push(format!("log: {}", log.display()));
+    if !o.no_reach {
+        report_reach(o, &job.name, &job.targets, job.unlocated, &mut |l| lines.push(l))?;
+    }
+    Ok((kind, lines))
 }
 
 /// The locations `triage` recorded for a harness (empty if none, or never triaged
@@ -308,21 +463,23 @@ fn read_targets(o: &Opts, harness: &str) -> (Vec<reach::Target>, usize) {
 }
 
 /// After fuzzing: which target lines does the corpus now reach? Unreached ones are
-/// what `assist` is for, so print the command. Problems here never fail the run.
-fn report_reach(o: &Opts, harness: &str, targets: &[reach::Target], unlocated: usize) -> Result<(), String> {
+/// what `assist` is for, so say the command. Lines go to `say` (the terminal when
+/// fuzzing one harness at a time, a per-harness buffer when in parallel). Problems
+/// here never fail the run.
+fn report_reach(o: &Opts, harness: &str, targets: &[reach::Target], unlocated: usize, say: &mut dyn FnMut(String)) -> Result<(), String> {
     if unlocated > 0 {
-        println!("  ({unlocated} triage target(s) have no source line and are ignored)");
+        say(format!("  ({unlocated} triage target(s) have no source line and are ignored)"));
     }
     if targets.is_empty() {
         return Ok(());
     }
     let scratch = state_dir(o).join("reach").join(harness);
     fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-    println!("  checking which of the {} target line(s) the corpus reaches ...", targets.len());
+    say(format!("  checking which of the {} target line(s) the corpus reaches ...", targets.len()));
     let m = match reach::measure(&o.root, &o.fuzz_cmd, harness, &scratch)? {
         reach::Measure::Done(m) => m,
         reach::Measure::Unavailable(why) => {
-            println!("  reach check skipped: {why}");
+            say(format!("  reach check skipped: {why}"));
             return Ok(());
         }
     };
@@ -332,20 +489,18 @@ fn report_reach(o: &Opts, harness: &str, targets: &[reach::Target], unlocated: u
     for (t, r) in &results {
         let hits = if let reach::Reach::Hit(n) = r { *n } else { 0 };
         tsv.push_str(&format!("{}\t{}\t{hits}\n", t.label(), r.label()));
-        match r {
-            reach::Reach::Hit(n) => println!("    {:<28} reached ({n} hits)", t.label()),
-            reach::Reach::Missed => {
-                println!("    {:<28} NOT reached   -> cargo kfuzz assist {harness} {}", t.label(), t.label())
-            }
-            reach::Reach::NoData => println!("    {:<28} no line data (blank, comment, or not compiled in)", t.label()),
-        }
+        say(match r {
+            reach::Reach::Hit(n) => format!("    {:<28} reached ({n} hits)", t.label()),
+            reach::Reach::Missed => format!("    {:<28} NOT reached   -> cargo kfuzz assist {harness} {}", t.label(), t.label()),
+            reach::Reach::NoData => format!("    {:<28} no line data (blank, comment, or not compiled in)", t.label()),
+        });
     }
     fs::write(scratch.parent().unwrap_or(&scratch).join(format!("{harness}.tsv")), tsv).map_err(|e| e.to_string())?;
     if m.crashing > 0 {
-        println!(
+        say(format!(
             "    note: {} of {} corpus inputs crash the harness and are not counted; a line only they reach shows as NOT reached",
             m.crashing, m.corpus
-        );
+        ));
     }
     Ok(())
 }
