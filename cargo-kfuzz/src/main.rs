@@ -35,8 +35,9 @@ options:
   --harness NAME        only this harness (triage, fuzz)
   --timeout SECS        Kani budget per harness (default: 60)
   --fuzz-time SECS      fuzzing budget per harness (default: 300)
-  -j, --jobs N          harnesses to fuzz at once (default: number of CPUs;
-                        1 = one at a time, with live fuzzer output)
+  -j, --jobs N          harnesses to run at once. triage: default half the CPUs
+                        (CBMC can need a lot of memory). fuzz: default all CPUs;
+                        1 = one at a time, with live fuzzer output
   --all                 fuzz proved harnesses too
   --no-reach            skip checking which triage targets the corpus reaches
   --kani-args \"...\"     replace the default Kani arguments
@@ -209,52 +210,116 @@ fn init(o: &Opts) -> Result<(), String> {
 
 // ---------------------------------------------------------------- triage
 
+/// Runs Kani on one harness and records everything that depends on it: the log,
+/// the seeds Kani's inputs become, and the targets file.
+fn triage_one(o: &Opts, h: &discover::Harness) -> Result<(Verdict, usize), String> {
+    let state = state_dir(o);
+    let run = kani::run(&o.root, &h.qualified(), o.timeout, &o.kani_args)?;
+    fs::write(state.join("logs").join(format!("{}.log", h.name)), &run.raw).map_err(|e| e.to_string())?;
+    let verdict = triage::classify(&run);
+
+    // Every concrete input Kani produced is a valid, precondition-respecting
+    // starting point for the fuzzer.
+    let mut seeds = 0;
+    for pb in &run.playbacks {
+        if util::write_seed(&corpus_dir(o, &h.name), "kani", &pb.concat())? {
+            seeds += 1;
+        }
+    }
+    let targets_file = targets_path(o, &h.name);
+    if let Verdict::Inconclusive { targets, .. } = &verdict {
+        let mut text = targets.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        fs::write(&targets_file, text).map_err(|e| e.to_string())?;
+    } else {
+        // `fuzz` reads this file, so a harness that is now proved (or has a
+        // counterexample) must not keep targets from an earlier inconclusive run.
+        let _ = fs::remove_file(&targets_file);
+    }
+    Ok((verdict, seeds))
+}
+
 fn triage(o: &Opts) -> Result<(), String> {
     let harnesses = selected(o)?;
     let state = state_dir(o);
     fs::create_dir_all(state.join("targets")).map_err(|e| e.to_string())?;
     fs::create_dir_all(state.join("logs")).map_err(|e| e.to_string())?;
 
-    let mut fresh = Vec::new();
-    for h in &harnesses {
-        eprint!("kani {:<28} ", h.name);
-        let run = kani::run(&o.root, &h.qualified(), o.timeout, &o.kani_args)?;
-        fs::write(state.join("logs").join(format!("{}.log", h.name)), &run.raw).map_err(|e| e.to_string())?;
-        let verdict = triage::classify(&run);
-
-        // Every concrete input Kani produced is a valid, precondition-respecting
-        // starting point for the fuzzer.
-        let mut seeds = 0;
-        for pb in &run.playbacks {
-            if util::write_seed(&corpus_dir(o, &h.name), "kani", &pb.concat())? {
-                seeds += 1;
-            }
-        }
-        let targets_file = targets_path(o, &h.name);
-        if let Verdict::Inconclusive { targets, .. } = &verdict {
-            let mut text = targets.join("\n");
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            fs::write(&targets_file, text).map_err(|e| e.to_string())?;
-        } else {
-            // `fuzz` reads this file, so a harness that is now proved (or has a
-            // counterexample) must not keep targets from an earlier inconclusive run.
-            let _ = fs::remove_file(&targets_file);
-        }
-        eprintln!("{:<15} seeds+{seeds}", verdict.label());
-        fresh.push(triage::Row::new(&h.name, &verdict));
+    // CBMC can use a lot of memory, so by default only half the CPUs run Kani at once.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = o.jobs.unwrap_or((cpus / 2).max(1)).clamp(1, harnesses.len());
+    let parallel = workers > 1;
+    if parallel {
+        eprintln!("triaging {} harness(es), {workers} at a time, up to {}s each", harnesses.len(), o.timeout);
     }
 
-    // Merge into the earlier results: triaging one harness must not forget the rest.
+    let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let print = Mutex::new(());
+    let done: Mutex<Vec<(usize, triage::Row)>> = Mutex::new(Vec::new());
+    let error: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(h) = harnesses.get(i) else { break };
+                    if parallel {
+                        eprintln!("start  {}", h.name);
+                    } else {
+                        eprint!("kani {:<28} ", h.name);
+                    }
+                    let started = Instant::now();
+                    match triage_one(o, h) {
+                        Ok((verdict, seeds)) => {
+                            lock(&done).push((i, triage::Row::new(&h.name, &verdict)));
+                            let n = finished.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _p = lock(&print);
+                            if parallel {
+                                eprintln!("[{n}/{}] {}: {} seeds+{seeds} ({}s)", harnesses.len(), h.name, verdict.label(), started.elapsed().as_secs());
+                            } else {
+                                eprintln!("{:<15} seeds+{seeds}", verdict.label());
+                            }
+                        }
+                        Err(e) => {
+                            if !parallel {
+                                eprintln!("{e}");
+                            }
+                            stop.store(true, Ordering::SeqCst);
+                            lock(&error).get_or_insert(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Merge whatever finished into the earlier results, even if the run was
+    // interrupted or failed part-way: a long run shouldn't lose its finished work.
+    // Rows are in harness order whatever order they completed in.
+    let mut fresh: Vec<(usize, triage::Row)> = std::mem::take(&mut *lock(&done));
+    fresh.sort_by_key(|(i, _)| *i);
+    let fresh: Vec<triage::Row> = fresh.into_iter().map(|(_, r)| r).collect();
     let tsv = state.join("triage.tsv");
     let old = triage::parse_rows(&fs::read_to_string(&tsv).unwrap_or_default());
     let order: Vec<String> = discover::find(&o.root)?.into_iter().map(|h| h.name).collect();
     let rows = triage::merge_rows(&order, old, fresh.clone());
-    // Write-then-rename so an interrupted run can't leave a truncated table behind.
-    let tmp = state.join("triage.tsv.tmp");
-    fs::write(&tmp, triage::format_rows(&rows)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &tsv).map_err(|e| e.to_string())?;
+    if !fresh.is_empty() {
+        // Write-then-rename so an interrupted run can't leave a truncated table behind.
+        let tmp = state.join("triage.tsv.tmp");
+        fs::write(&tmp, triage::format_rows(&rows)).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &tsv).map_err(|e| e.to_string())?;
+    }
+    if let Some(e) = lock(&error).take() {
+        if !fresh.is_empty() {
+            eprintln!("{} of {} harness(es) finished; their results were saved to {}", fresh.len(), harnesses.len(), tsv.display());
+        }
+        return Err(e);
+    }
 
     println!("\n{:<28} {:<15} detail", "harness", "verdict");
     for r in &rows {

@@ -59,7 +59,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 cargo install --path cargo-kfuzz
 cd your-crate
 cargo kfuzz init                          # generates fuzz/ (cargo-fuzz layout)
-cargo kfuzz triage --timeout 60           # Kani per harness → verdicts, seeds, targets
+cargo kfuzz triage --timeout 60 -j 4      # Kani per harness (4 at once) → verdicts, seeds, targets
 cargo kfuzz fuzz --fuzz-time 300 -j 4    # fuzz everything not proved (4 at a time), then report which
                                           # triage targets the corpus reaches
 cargo kfuzz assist check_rle src/lib.rs:49   # solver-assisted seed for a stuck line
@@ -132,8 +132,18 @@ each fuzzer's raw output goes to `.kfuzz/logs/fuzz-<harness>.log` and a short
 summary (the panic, the failing input, the reach report) is printed as each one
 finishes. A fuzz command that fails without finding anything (a build error) is
 reported separately as "could not run", not as a crash. Interrupting
-`cargo-kfuzz` stops every fuzzer. `triage` (Kani) still runs one harness at a
-time.
+`cargo-kfuzz` stops every fuzzer.
+
+**Parallel triage.** `triage` takes the same `-j N` and runs one
+`cargo kani --harness <h> --exact` per harness, up to N at once. The default is
+**half the CPUs**, because CBMC can need a lot of memory: even the three trivial
+demo harnesses peaked at about 3 GB together (1.8 GB for the largest), so on real
+code, lower `-j` if the machine starts swapping. `--timeout` is per harness.
+Separate Kani runs can share one `target/` directory (Cargo's lock serializes the
+compile; the proofs then overlap). Kani has its own `-j`, but a single combined
+run can't give each harness its own timeout, log and verdict, so kfuzz doesn't
+use it. Interrupting `triage` stops every Kani process and still saves the
+verdicts of the harnesses that had finished.
 
 ## Status
 
@@ -142,12 +152,12 @@ Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 27 unit tests and 7 integration tests (the parallel runner against a fake fuzzer: timing, the job cap, summaries, interrupts) pass, and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. Parallel `fuzz` was run with real cargo-fuzz on the demo (three harnesses at once, including a simultaneous rebuild). |
+| `cargo-kfuzz` | 27 unit tests and 13 integration tests (the parallel `fuzz` and `triage` runners against a fake fuzzer and a fake Kani: timing, the job cap, summaries, merged results, interrupts) pass, and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. Parallel `fuzz` and `triage` were run with real cargo-fuzz and Kani on the demo (three harnesses at once, including a simultaneous rebuild; same verdicts as sequential, about half the wall time). |
 | `kfuzz` runtime | 3 unit tests (playback layout decoding). Seed transfer is verified end to end for `[u8; N]` inputs: Kani's counterexample for `check_header` and the `assist` seed for `check_rle` crash their fuzz targets when replayed from the corpus. The layout for tuples, `Option`, `bool` and `char` is still assumed, not checked against real playback output. |
 | `kfuzz-macros` | compiles (syn 2). 21 unit tests check the expansion for both builds (generated items and their `cfg`s, Kani attributes, parameter order, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated non-Kani code under `deny(warnings)`. The `cfg(kani)` half can only be checked for shape in tests; it was run for real on the demo. |
 | Kani flags and parser | `DEFAULT_KANI_ARGS` and `DEFAULT_ASSIST_ARGS` work unchanged on 0.67.0, and a command-line `--unwind` does override `#[kani::unwind]`. The parser handles check records, concrete playback and unwinding progress. Unstable flag names do change between Kani releases, so recheck after upgrading. |
 | demo | all three verdicts match the table above. The fuzzer finds the RLE panic within seconds; `assist` reaches `src/lib.rs:49` (inside the inner loop) in about 90 s. |
-| not verified | Linux (only macOS was tried); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); parallel `triage` (Kani still runs one harness at a time); parallel `fuzz` on many harnesses at scale; a large codebase. Kani took about a minute even on the trivial demo harnesses, so per-harness cost is the main open question. |
+| not verified | Linux (only macOS was tried); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); parallel `triage` and `fuzz` on many harnesses at scale (the default job count ignores available RAM); a large codebase. Kani took about a minute even on the trivial demo harnesses, so per-harness cost is the main open question. |
 
 ## Known limitations (v0)
 
