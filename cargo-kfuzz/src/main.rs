@@ -42,7 +42,10 @@ options:
   --no-reach            skip checking which triage targets the corpus reaches
   --kani-args \"...\"     replace the default Kani arguments
   --assist-args \"...\"   replace the extra arguments used for assist queries
-  --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")";
+  --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")
+
+exit status: 0 success. 1 an error, an interrupt, or (fuzz) a fuzz command that
+could not run. 2 (fuzz) a crash was found.";
 
 // Check these against your Kani version: unstable flag names have changed over time.
 const DEFAULT_KANI_ARGS: &str = "-Z function-contracts -Z concrete-playback --concrete-playback=print";
@@ -114,23 +117,27 @@ fn main() {
     if args.first().is_some_and(|a| a == "kfuzz") {
         args.remove(0); // invoked as `cargo kfuzz ...`
     }
-    let result = match args.split_first() {
+    let result: Result<i32, String> = match args.split_first() {
         None => Err(USAGE.to_string()),
         Some((cmd, rest)) => parse_opts(rest).and_then(|o| match cmd.as_str() {
-            "init" => init(&o),
-            "triage" => triage(&o),
+            "init" => init(&o).map(|()| 0),
+            "triage" => triage(&o).map(|()| 0),
             "fuzz" => fuzz(&o),
-            "assist" => assist(&o),
+            "assist" => assist(&o).map(|()| 0),
             "help" | "-h" | "--help" => {
                 println!("{USAGE}");
-                Ok(())
+                Ok(0)
             }
             other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
         }),
     };
-    if let Err(e) = result {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    match result {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -363,7 +370,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn fuzz(o: &Opts) -> Result<(), String> {
+/// Exit status of `cargo kfuzz fuzz`: 0 when every harness ran clean, 2 when a crash
+/// was found (the actionable result, so it wins), 1 for anything else that went
+/// wrong: a fuzz command that could not run, an error, an interrupt.
+const EXIT_FAILED: i32 = 1;
+const EXIT_CRASHES: i32 = 2;
+
+fn fuzz(o: &Opts) -> Result<i32, String> {
     if o.fuzz_cmd.is_empty() {
         return Err("--fuzz-cmd is empty".into());
     }
@@ -395,12 +408,25 @@ fn fuzz(o: &Opts) -> Result<(), String> {
     if !found.failed.is_empty() {
         println!("could not run: {}  (see .kfuzz/logs/fuzz-<harness>.log)", found.failed.join(", "));
     }
-    Ok(())
+    Ok(if !found.crashed.is_empty() {
+        EXIT_CRASHES
+    } else if !found.failed.is_empty() {
+        EXIT_FAILED
+    } else {
+        0
+    })
+}
+
+fn record(found: &mut Findings, name: &str, kind: fuzzout::Kind) {
+    match kind {
+        fuzzout::Kind::Crash => found.crashed.push(name.to_string()),
+        fuzzout::Kind::Failed => found.failed.push(name.to_string()),
+        fuzzout::Kind::Clean => {}
+    }
 }
 
 /// One harness at a time, with the fuzzer's own output live on the terminal.
 fn fuzz_sequential(o: &Opts, jobs: &[FuzzJob]) -> Result<Findings, String> {
-    let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
     let mut found = Findings::default();
     for job in jobs {
         println!("fuzz {} ({}) for {}s", job.name, job.verdict, o.fuzz_time);
@@ -408,18 +434,8 @@ fn fuzz_sequential(o: &Opts, jobs: &[FuzzJob]) -> Result<Findings, String> {
             let list: Vec<String> = job.targets.iter().map(|t| t.label()).collect();
             println!("  triage targets: {}", list.join(", "));
         }
-        let status = Command::new(prog)
-            .args(base)
-            .args(["run", &job.name, "--", &format!("-max_total_time={}", o.fuzz_time)])
-            .current_dir(&o.root)
-            .status()
-            .map_err(|e| format!("could not run {}: {e}", o.fuzz_cmd.join(" ")))?;
-        if !status.success() {
-            found.crashed.push(job.name.clone());
-        }
-        if !o.no_reach {
-            report_reach(o, &job.name, &job.targets, job.unlocated, &mut |l| println!("{l}"))?;
-        }
+        let kind = fuzz_one(o, job, true, &mut |l| println!("{l}"))?;
+        record(&mut found, &job.name, kind);
     }
     Ok(found)
 }
@@ -460,15 +476,16 @@ fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings,
                         }
                     }
                     let started = Instant::now();
-                    match fuzz_one(o, job) {
-                        Ok((kind, lines)) => {
+                    let mut lines: Vec<String> = Vec::new();
+                    match fuzz_one(o, job, false, &mut |l| lines.push(l)) {
+                        Ok(kind) => {
                             lock(&kinds)[i] = Some(kind);
                             let n = finished.fetch_add(1, Ordering::SeqCst) + 1;
                             // One block per harness, so concurrent finishes don't interleave.
                             let _p = lock(&print);
                             println!("[{n}/{}] {}: {} ({}s)", jobs.len(), job.name, kind.label(), started.elapsed().as_secs());
                             for l in lines {
-                                println!("    {l}");
+                                println!("  {l}");
                             }
                         }
                         Err(e) => {
@@ -486,39 +503,48 @@ fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings,
     }
     let mut found = Findings::default();
     for (job, kind) in jobs.iter().zip(lock(&kinds).iter()) {
-        match kind {
-            Some(fuzzout::Kind::Crash) => found.crashed.push(job.name.clone()),
-            Some(fuzzout::Kind::Failed) => found.failed.push(job.name.clone()),
-            _ => {}
+        if let Some(kind) = kind {
+            record(&mut found, &job.name, *kind);
         }
     }
     Ok(found)
 }
 
-/// Runs and summarizes one harness. `Err` is fatal (interrupted, or the fuzz
-/// command couldn't be started); a crash is a normal result.
-fn fuzz_one(o: &Opts, job: &FuzzJob) -> Result<(fuzzout::Kind, Vec<String>), String> {
+/// Runs one harness and reports on it through `say`: the fuzzer's output goes to the
+/// terminal as it arrives when `live` (a single harness), otherwise only into the
+/// log, with a short summary. Either way the output is captured, classified and
+/// logged. `Err` is fatal (interrupted, or the command couldn't be started); a crash
+/// is a normal result.
+fn fuzz_one(o: &Opts, job: &FuzzJob, live: bool, say: &mut dyn FnMut(String)) -> Result<fuzzout::Kind, String> {
     let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
     let mut cmd = Command::new(prog);
     cmd.args(base).args(["run", &job.name, "--", &format!("-max_total_time={}", o.fuzz_time)]).current_dir(&o.root);
-    let out = proc::run(cmd, Duration::from_secs(o.fuzz_time + BUILD_SLACK), Duration::from_secs(10)).map_err(|e| match e {
+    let limit = Duration::from_secs(o.fuzz_time + BUILD_SLACK);
+    let run = if live { proc::run_live } else { proc::run };
+    let out = run(cmd, limit, Duration::from_secs(10)).map_err(|e| match e {
         proc::RunError::Spawn(e) => format!("could not run {}: {e}", o.fuzz_cmd.join(" ")),
         proc::RunError::Interrupted => e.to_string(),
     })?;
 
+    fs::create_dir_all(state_dir(o).join("logs")).map_err(|e| e.to_string())?;
     let log = state_dir(o).join("logs").join(format!("fuzz-{}.log", job.name));
     fs::write(&log, &out.output).map_err(|e| format!("write {}: {e}", log.display()))?;
     let kind = fuzzout::classify(out.success, out.timed_out, &out.output);
-    let mut lines: Vec<String> = Vec::new();
     if out.timed_out {
-        lines.push(format!("killed: no result within {}s (--fuzz-time plus a safety margin for building)", o.fuzz_time + BUILD_SLACK));
+        say(format!("  killed: no result within {}s (--fuzz-time plus a safety margin for building)", o.fuzz_time + BUILD_SLACK));
     }
-    lines.extend(fuzzout::summarize(kind, &out.output));
-    lines.push(format!("log: {}", log.display()));
+    if live {
+        say(format!("  result: {}", kind.label()));
+    } else {
+        for l in fuzzout::summarize(kind, &out.output) {
+            say(format!("  {l}"));
+        }
+    }
+    say(format!("  log: {}", log.display()));
     if !o.no_reach {
-        report_reach(o, &job.name, &job.targets, job.unlocated, &mut |l| lines.push(l))?;
+        report_reach(o, &job.name, &job.targets, job.unlocated, say)?;
     }
-    Ok((kind, lines))
+    Ok(kind)
 }
 
 /// The locations `triage` recorded for a harness (empty if none, or never triaged

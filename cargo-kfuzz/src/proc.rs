@@ -14,7 +14,7 @@
 //! flight at once (parallel fuzzing); they share one set of handlers.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,15 +112,36 @@ pub struct Outcome {
     pub timed_out: bool,
 }
 
+/// Where to echo a pipe's bytes as they arrive (for `run_live`).
+#[derive(Clone, Copy)]
+enum Tee {
+    Stdout,
+    Stderr,
+}
+
+impl Tee {
+    fn write(self, bytes: &[u8]) {
+        fn put(mut out: impl Write, bytes: &[u8]) {
+            // One lock for write and flush, so another thread's output can't land mid-chunk.
+            let _ = out.write_all(bytes).and_then(|_| out.flush());
+        }
+        match self {
+            Tee::Stdout => put(io::stdout().lock(), bytes),
+            Tee::Stderr => put(io::stderr().lock(), bytes),
+        }
+    }
+}
+
 /// Collects a pipe on a thread, into a buffer that stays readable even if some
-/// process that escaped the group keeps the pipe open.
+/// process that escaped the group keeps the pipe open. With a `Tee`, also echoes
+/// each chunk to our own stdout/stderr as it arrives.
 struct Capture {
     buf: Arc<Mutex<Vec<u8>>>,
     handle: thread::JoinHandle<()>,
 }
 
 impl Capture {
-    fn start<R: Read + Send + 'static>(mut pipe: R) -> Self {
+    fn start<R: Read + Send + 'static>(mut pipe: R, tee: Option<Tee>) -> Self {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buf);
         let handle = thread::spawn(move || {
@@ -128,7 +149,12 @@ impl Capture {
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if let Some(t) = tee {
+                            t.write(&chunk[..n]);
+                        }
+                        sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n])
+                    }
                 }
             }
         });
@@ -185,15 +211,27 @@ fn stop_group(child: &mut Child, status: &mut Option<ExitStatus>, pgid: i32, gra
 }
 
 /// Runs `cmd` to completion or until `timeout`, whichever comes first, and
-/// guarantees that no process of its group outlives this call.
-pub fn run(mut cmd: Command, timeout: Duration, grace: Duration) -> Result<Outcome, RunError> {
+/// guarantees that no process of its group outlives this call. Output is only
+/// captured.
+pub fn run(cmd: Command, timeout: Duration, grace: Duration) -> Result<Outcome, RunError> {
+    run_impl(cmd, timeout, grace, false)
+}
+
+/// Like `run`, but also echoes the child's stdout and stderr to ours as they
+/// arrive, so a single long command (a fuzzer) stays watchable while its output is
+/// still captured for classification.
+pub fn run_live(cmd: Command, timeout: Duration, grace: Duration) -> Result<Outcome, RunError> {
+    run_impl(cmd, timeout, grace, true)
+}
+
+fn run_impl(mut cmd: Command, timeout: Duration, grace: Duration, live: bool) -> Result<Outcome, RunError> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
 
     let _signals = SignalGuard::install();
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     let pgid = child.id() as i32;
-    let stdout = Capture::start(child.stdout.take().expect("piped"));
-    let stderr = Capture::start(child.stderr.take().expect("piped"));
+    let stdout = Capture::start(child.stdout.take().expect("piped"), live.then_some(Tee::Stdout));
+    let stderr = Capture::start(child.stderr.take().expect("piped"), live.then_some(Tee::Stderr));
 
     let start = Instant::now();
     let mut status: Option<ExitStatus> = None;

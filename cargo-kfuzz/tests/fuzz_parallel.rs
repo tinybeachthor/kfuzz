@@ -211,3 +211,100 @@ fn interrupting_stops_every_fuzzer_and_exits_with_an_error() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+// ---- exit status ---------------------------------------------------------------
+// 0 clean, 2 a crash was found, 1 anything else that went wrong. Checked in both
+// modes: `-j 1` (live output) and parallel share one runner.
+
+fn code(p: &Project, names_args: &[&str]) -> (Option<i32>, String) {
+    let (out, _) = p.run(names_args);
+    (out.status.code(), text(&out))
+}
+
+#[test]
+fn exits_zero_when_every_harness_runs_clean() {
+    for jobs in ["1", "2"] {
+        let p = Project::new(&format!("exit-clean-{jobs}"), &["alpha", "beta"]);
+        let (c, t) = code(&p, &["--fuzz-time", "1", "--jobs", jobs]);
+        assert_eq!(c, Some(0), "-j {jobs}\n{t}");
+        assert!(t.contains("no crashes"), "{t}");
+    }
+}
+
+#[test]
+fn exits_two_when_a_crash_is_found() {
+    for jobs in ["1", "2"] {
+        let p = Project::new(&format!("exit-crash-{jobs}"), &["alpha", "crashy"]);
+        let (c, t) = code(&p, &["--fuzz-time", "1", "--jobs", jobs]);
+        assert_eq!(c, Some(2), "-j {jobs}\n{t}");
+        assert!(t.contains("crashes in: crashy"), "{t}");
+    }
+}
+
+#[test]
+fn a_fuzz_command_that_cannot_run_exits_one_and_is_not_called_a_crash() {
+    // In both modes: `-j 1` used to count any non-zero exit as a crash.
+    for jobs in ["1", "2"] {
+        let p = Project::new(&format!("exit-broken-{jobs}"), &["alpha", "broken"]);
+        let (c, t) = code(&p, &["--fuzz-time", "1", "--jobs", jobs]);
+        assert_eq!(c, Some(1), "-j {jobs}\n{t}");
+        assert!(t.contains("could not run: broken"), "{t}");
+        assert!(!t.contains("crashes in:") && !t.contains("no crashes"), "{t}");
+    }
+}
+
+#[test]
+fn a_crash_wins_over_a_command_that_could_not_run() {
+    for jobs in ["1", "4"] {
+        let p = Project::new(&format!("exit-both-{jobs}"), &FOUR);
+        let (c, t) = code(&p, &["--fuzz-time", "1", "--jobs", jobs]);
+        assert_eq!(c, Some(2), "-j {jobs}\n{t}");
+        assert!(t.contains("crashes in: crashy") && t.contains("could not run: broken"), "{t}");
+    }
+}
+
+#[test]
+fn errors_before_any_fuzzing_exit_one() {
+    let p = Project::new("exit-error", &["alpha"]);
+    fs::remove_file(p.root.join(".kfuzz/triage.tsv")).unwrap();
+    let (c, t) = code(&p, &["--jobs", "2"]);
+    assert_eq!(c, Some(1), "{t}");
+    assert!(t.contains("no triage results yet"), "{t}");
+}
+
+#[test]
+fn one_at_a_time_still_shows_the_fuzzers_output_live_and_logs_it() {
+    let p = Project::new("live", &["alpha"]);
+    let (out, _) = p.run(&["--fuzz-time", "1", "--jobs", "1"]);
+    let t = text(&out);
+    assert!(t.contains("fuzz alpha (inconclusive) for 1s"), "{t}");
+    assert!(t.contains("Done 100 runs in 1 second(s)"), "the fuzzer's own output should reach the terminal: {t}");
+    assert!(t.contains("result: clean") && t.contains("log: "), "{t}");
+    let log = fs::read_to_string(p.root.join(".kfuzz/logs/fuzz-alpha.log")).unwrap();
+    assert!(log.contains("Done 100 runs in 1 second(s)"), "{log}");
+}
+
+#[test]
+fn interrupting_a_one_at_a_time_run_stops_the_fuzzer_and_skips_the_rest() {
+    let p = Project::new("interrupt-seq", &["alpha", "beta"]);
+    let child = p.command(&["--fuzz-time", "60", "--jobs", "1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let up = Instant::now();
+    while !(read_pid(&p.root, "pid-alpha").is_some() && read_pid(&p.root, "sleeppid-alpha").is_some()) {
+        assert!(up.elapsed() < Duration::from_secs(15), "fuzzer did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pids = [read_pid(&p.root, "pid-alpha").unwrap(), read_pid(&p.root, "sleeppid-alpha").unwrap()];
+    assert!(pids.iter().all(|&p| alive(p)));
+
+    Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("interrupted"), "{}", text(&out));
+    assert!(read_pid(&p.root, "pid-beta").is_none(), "the next harness must not start after an interrupt");
+
+    let gone = Instant::now();
+    while pids.iter().any(|&p| alive(p)) {
+        assert!(gone.elapsed() < Duration::from_secs(5), "the fuzzer survived the interrupt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
