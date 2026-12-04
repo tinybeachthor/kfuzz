@@ -535,6 +535,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kfuzz-bench"
+version = "0.1.0"
+dependencies = [
+ "kfuzz",
+]
+
+[[package]]
 name = "kfuzz-demo"
 version = "0.1.0"
 dependencies = [

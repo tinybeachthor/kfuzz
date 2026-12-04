@@ -153,7 +153,7 @@ fn a_checksum_is_recognised_as_hash_like_after_one_round_of_probes() {
     let prog = |input: &[u8], r: &mut Rec| r.cmp(8, 4, u64::from(crc32(input)), 0xDEAD_BEEF);
     let mut p = synth(prog);
     let out = solve_target(&mut p, &[1, 2, 3, 4, 5, 6, 7, 8], k(8, 0), 5000);
-    let Outcome::HandedOff { reason, landscape, execs } = &out else { panic!("{out:?}") };
+    let Outcome::HandedOff { reason, landscape, execs, .. } = &out else { panic!("{out:?}") };
     assert_eq!(*reason, Reason::HashLike);
     assert_eq!(*landscape, Some(Landscape::HashLike));
     assert!(*execs <= 1 + 8 * 7, "{execs} execs: the probes are the whole cost");
@@ -203,7 +203,7 @@ fn already_equal_operands_cost_one_execution() {
     let prog = |_: &[u8], r: &mut Rec| r.cmp(12, 4, 3, 3);
     let mut p = synth(prog);
     let out = solve_target(&mut p, &[0; 4], k(12, 0), 500);
-    assert_eq!(out, Outcome::HandedOff { reason: Reason::AlreadyEqual, landscape: None, execs: 1 });
+    assert_eq!(out, Outcome::HandedOff { reason: Reason::AlreadyEqual, landscape: None, execs: 1, progress: (0, 0) });
 }
 
 #[test]
@@ -245,4 +245,35 @@ fn descent_does_not_trade_the_path_for_progress() {
     let input = solved_input(&out);
     assert!(input[0] < 4, "the path to the target changed: {input:?}");
     assert_eq!(u64::from(input[0]) + u64::from(input[1]), 100);
+}
+
+#[test]
+fn without_the_execution_order_only_presence_of_the_target_is_checked() {
+    // the same program as the path test, but reported unordered like cmplog's map:
+    // the path cannot be checked, so b0 may be used (and that is accepted)
+    struct Unordered;
+    impl Probe for Unordered {
+        fn run(&mut self, input: &[u8]) -> Exec {
+            let mut r = Rec::default();
+            if input[0] >= 4 {
+                r.cmp(20, 1, 0, 0);
+            }
+            let v = u64::from(input[0]) + u64::from(input[1]);
+            r.cmp(21, 4, v * v, 10_000);
+            Exec { cmps: r.cmps, unordered: true, ..Exec::default() }
+        }
+    }
+    let out = solve_target(&mut Unordered, &[0, 0], k(21, 0), 2000);
+    let input = solved_input(&out);
+    assert_eq!(u64::from(input[0]) + u64::from(input[1]), 100);
+}
+
+#[test]
+fn a_handed_off_descent_reports_how_far_it_got() {
+    // distance can be lowered to 1 but never to 0: even values only
+    let prog = |input: &[u8], r: &mut Rec| r.cmp(30, 4, u64::from(input[0] & !1) * u64::from(input[0] & !1), 10_000 + 1);
+    let mut p = synth(prog);
+    let out = solve_target(&mut p, &[2], k(30, 0), 2000);
+    let Outcome::HandedOff { progress: (start, best), .. } = out else { panic!("{out:?}") };
+    assert!(start > best && best > 0, "progress {start} -> {best}");
 }

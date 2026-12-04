@@ -29,13 +29,14 @@ use libafl::{
 use libafl_bolts::{
     nonzero,
     rands::StdRand,
-    shmem::{ShMemProvider, StdShMemProvider},
+    shmem::{MmapShMemProvider, ShMemProvider},
     tuples::tuple_list,
 };
 use libafl_targets::{extra_counters, CmpLogObserver};
 
 use crate::cli::{self, Options};
 use crate::files;
+use crate::gradient::{self, GradientStage};
 use crate::narrow::NarrowCmps;
 
 /// Exit status libFuzzer uses when it finds a failing input.
@@ -99,7 +100,7 @@ fn fuzz(harness: fn(&[u8]), o: &Options) -> i32 {
         unsafe { std::env::set_var(DEADLINE_ENV, deadline.to_string()) };
     }
 
-    let mut shmem = match StdShMemProvider::new() {
+    let mut shmem = match MmapShMemProvider::new() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kfuzz-libafl: shared memory: {e}");
@@ -270,6 +271,7 @@ where
         ShadowTracingStage::new(),
         NarrowCmps,
         StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))),
+        GradientStage::new(o.gradient),
         StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations())),
     );
 
@@ -300,6 +302,9 @@ where
     }
     if let Some(dir) = &corpus_dir {
         sync_corpus(&state, dir, &mut known);
+    }
+    if let Some(line) = gradient::stats().summary() {
+        eprintln!("kfuzz-libafl: {line}");
     }
     println!("Done {} runs in {} second(s)", *state.executions() - start_execs, started.elapsed().as_secs());
     let _ = fs::write(result, "done\n");

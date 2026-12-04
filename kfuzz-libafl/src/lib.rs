@@ -15,6 +15,7 @@
 pub mod cli;
 mod engine;
 pub mod files;
+pub mod gradient;
 pub mod narrow;
 pub mod solve;
 

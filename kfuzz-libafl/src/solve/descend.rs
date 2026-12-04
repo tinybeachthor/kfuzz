@@ -32,7 +32,8 @@ pub struct Hit {
 #[derive(Debug)]
 pub enum Result {
     Solved(Hit),
-    Stuck(Reason),
+    /// Gave up: why, the distance at the start and the closest it got.
+    Stuck { reason: Reason, start: u64, best: u64 },
 }
 
 enum Eval {
@@ -113,15 +114,16 @@ pub fn descend<P: Probe>(meter: &mut Meter<'_, P>, input: &[u8], target: &Target
     let mut cur_loss = match eval(meter, &cur, target, metric) {
         Ok(Eval::Loss(l)) => l,
         Ok(Eval::Solved(c)) => return Result::Solved(Hit { input: cur, coverage: c }),
-        Ok(Eval::Gone) => return Result::Stuck(Reason::TargetGone),
-        Err(()) => return Result::Stuck(Reason::Budget),
+        Ok(Eval::Gone) => return Result::Stuck { reason: Reason::TargetGone, start: 0, best: 0 },
+        Err(()) => return Result::Stuck { reason: Reason::Budget, start: 0, best: 0 },
     };
+    let start = cur_loss;
 
     loop {
         let mut improved = false;
         for &pos in target.bytes {
             if out_of_budget(meter) {
-                return Result::Stuck(Reason::Budget);
+                return Result::Stuck { reason: Reason::Budget, start, best: cur_loss };
             }
             let step = match metric {
                 Metric::Distance => arithmetic_search(meter, &mut cur, pos, cur_loss, target, metric, &out_of_budget),
@@ -134,11 +136,11 @@ pub fn descend<P: Probe>(meter: &mut Meter<'_, P>, input: &[u8], target: &Target
                     improved = true;
                 }
                 Step::Same => {}
-                Step::Budget => return Result::Stuck(Reason::Budget),
+                Step::Budget => return Result::Stuck { reason: Reason::Budget, start, best: cur_loss },
             }
         }
         if !improved {
-            return Result::Stuck(Reason::LocalMinimum);
+            return Result::Stuck { reason: Reason::LocalMinimum, start, best: cur_loss };
         }
     }
 }

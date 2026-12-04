@@ -81,10 +81,14 @@ pub fn mask(width: u8) -> u64 {
 /// What one execution showed.
 #[derive(Clone, Debug, Default)]
 pub struct Exec {
-    /// Every comparison, in execution order.
+    /// Every comparison, in execution order (see `unordered`).
     pub cmps: Vec<Cmp>,
     pub new_coverage: bool,
     pub crashed: bool,
+    /// The comparisons are not in execution order (cmplog's map keeps a count per
+    /// site, not the order across sites), so the path to a comparison is unknown and
+    /// only its presence can be checked.
+    pub unordered: bool,
 }
 
 impl Exec {
@@ -95,6 +99,9 @@ impl Exec {
     /// The comparisons up to and including `key`, as keys: the path that led there.
     pub fn path_to(&self, key: Key) -> Option<Vec<Key>> {
         let i = self.cmps.iter().position(|c| c.key == key)?;
+        if self.unordered {
+            return Some(vec![key]);
+        }
         Some(self.cmps[..=i].iter().map(|c| c.key).collect())
     }
 }
@@ -157,7 +164,9 @@ pub enum Reason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Solved { input: Vec<u8>, how: How, execs: usize },
-    HandedOff { reason: Reason, landscape: Option<Landscape>, execs: usize },
+    /// `progress` is the distance to equal before and after (0, 0 when nothing was
+    /// descended): what the bandit learns from.
+    HandedOff { reason: Reason, landscape: Option<Landscape>, execs: usize, progress: (u64, u64) },
 }
 
 impl Outcome {
@@ -175,7 +184,7 @@ impl Outcome {
 /// `max_execs` executions of the program.
 pub fn solve_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: usize) -> Outcome {
     let mut meter = Meter::new(probe, max_execs);
-    let off = |meter: &Meter<'_, P>, reason, landscape| Outcome::HandedOff { reason, landscape, execs: meter.used };
+    let off = |meter: &Meter<'_, P>, reason, landscape| Outcome::HandedOff { reason, landscape, execs: meter.used, progress: (0, 0) };
 
     let Some(base) = meter.run(input) else { return off(&meter, Reason::Budget, None) };
     let Some(&base_cmp) = base.get(key) else { return off(&meter, Reason::TargetGone, None) };
@@ -214,7 +223,7 @@ pub fn solve_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: 
 fn finish<P: Probe>(meter: &mut Meter<'_, P>, input: &[u8], target: &descend::Target<'_>, metric: descend::Metric, cap: usize, landscape: Landscape) -> Outcome {
     match descend::descend(meter, input, target, metric, cap) {
         descend::Result::Solved(hit) => Outcome::Solved { input: hit.input, how: if hit.coverage { How::Coverage } else { How::Descent }, execs: meter.used },
-        descend::Result::Stuck(reason) => Outcome::HandedOff { reason, landscape: Some(landscape), execs: meter.used },
+        descend::Result::Stuck { reason, start, best } => Outcome::HandedOff { reason, landscape: Some(landscape), execs: meter.used, progress: (start, best) },
     }
 }
 

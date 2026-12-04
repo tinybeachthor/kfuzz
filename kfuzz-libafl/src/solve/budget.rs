@@ -49,7 +49,13 @@ impl Bandit {
 
     /// The arm to try next: untried arms first, then the highest upper confidence bound.
     pub fn pick(&self) -> Option<Key> {
-        let live = || self.arms.iter().filter(|(_, a)| !a.done);
+        self.pick_where(|_| true)
+    }
+
+    /// Like [`pick`](Self::pick), among the arms `allowed` accepts (the ones the current
+    /// input actually reaches).
+    pub fn pick_where(&self, allowed: impl Fn(Key) -> bool) -> Option<Key> {
+        let live = || self.arms.iter().filter(|(k, a)| !a.done && allowed(**k));
         if let Some((k, _)) = live().filter(|(_, a)| a.pulls == 0).min_by_key(|(k, _)| **k) {
             return Some(*k);
         }
@@ -91,6 +97,16 @@ mod tests {
         assert_eq!(b.pick(), Some(key(2)));
         b.record(key(2), 100, 100, 10);
         assert_eq!(b.pick(), Some(key(3)));
+    }
+
+    #[test]
+    fn picking_can_be_restricted_to_the_arms_the_input_reaches() {
+        let mut b = Bandit::default();
+        for s in 1..=3 {
+            b.add(key(s));
+        }
+        assert_eq!(b.pick_where(|k| k.site >= 2), Some(key(2)));
+        assert_eq!(b.pick_where(|k| k.site > 3), None);
     }
 
     #[test]

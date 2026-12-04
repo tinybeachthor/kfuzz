@@ -1,0 +1,10 @@
+[package]
+name = "kfuzz-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+kfuzz = { path = "../kfuzz" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

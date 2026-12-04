@@ -7,6 +7,7 @@
 //!   -artifact_prefix=P   where crashing inputs go (`P` + `crash-<sha1>`)
 //!   -timeout=N           per-input time limit in seconds (default 10)
 //!   -max_len=N           longest input (default 4096)
+//!   -gradient=0|1        the comparison-solving stage (default 1; this engine's own flag)
 //!   DIR...               corpus directories; new inputs go to the first
 //!   FILE...              replay these inputs once and exit
 //! Any other `-flag=value` is accepted and ignored (with a note), so scripts written
@@ -22,6 +23,7 @@ pub struct Options {
     pub artifact_prefix: String,
     pub timeout: u64,
     pub max_len: usize,
+    pub gradient: bool,
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub ignored: Vec<String>,
@@ -36,6 +38,7 @@ impl Default for Options {
             artifact_prefix: String::new(),
             timeout: 10,
             max_len: 4096,
+            gradient: true,
             dirs: Vec::new(),
             files: Vec::new(),
             ignored: Vec::new(),
@@ -63,6 +66,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 "artifact_prefix" => o.artifact_prefix = value.to_string(),
                 "timeout" => o.timeout = number(name, value)?.max(1),
                 "max_len" => o.max_len = number(name, value)?.max(1) as usize,
+                "gradient" => o.gradient = number(name, value)? != 0,
                 _ => o.ignored.push(a.clone()),
             }
         } else {
@@ -113,6 +117,13 @@ mod tests {
         let o = parse(args(&["--max_total_time=3", "-use_value_profile=1", "-print_final_stats=1"])).unwrap();
         assert_eq!(o.max_total_time, 3);
         assert_eq!(o.ignored, ["-use_value_profile=1", "-print_final_stats=1"]);
+    }
+
+    #[test]
+    fn the_gradient_stage_is_on_unless_switched_off() {
+        assert!(parse(args(&[])).unwrap().gradient);
+        assert!(!parse(args(&["-gradient=0"])).unwrap().gradient);
+        assert!(parse(args(&["-gradient=1"])).unwrap().gradient);
     }
 
     #[test]

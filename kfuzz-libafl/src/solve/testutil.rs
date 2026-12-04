@@ -34,7 +34,7 @@ impl<F: FnMut(&[u8], &mut Rec)> Probe for Synth<F> {
         self.runs += 1;
         let mut r = Rec::default();
         (self.f)(input, &mut r);
-        Exec { cmps: r.cmps, new_coverage: r.cov, crashed: false }
+        Exec { cmps: r.cmps, new_coverage: r.cov, crashed: false, unordered: false }
     }
 }
 
