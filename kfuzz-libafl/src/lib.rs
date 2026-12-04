@@ -16,5 +16,6 @@ pub mod cli;
 mod engine;
 pub mod files;
 pub mod narrow;
+pub mod solve;
 
 pub use engine::main;
