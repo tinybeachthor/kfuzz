@@ -153,6 +153,32 @@ run can't give each harness its own timeout, log and verdict, so kfuzz doesn't
 use it. Interrupting `triage` stops every Kani process and still saves the
 verdicts of the harnesses that had finished.
 
+**Engines.** `fuzz` runs libFuzzer through cargo-fuzz by default. `--engine
+libafl` runs `kfuzz-libafl` instead: an in-process LibAFL fuzzer with
+libFuzzer's command line and output (`-max_total_time`, `-artifact_prefix`,
+`crash-<sha1>` artifacts, `Done N runs`, exit status 77 on a crash), so
+corpus layout, summaries, logs, `-j` and the exit status behave the same. What
+it adds is comparison logging (cmplog) with input-to-state replacement, made
+width-aware: LLVM often widens a masked 32-bit compare to 64 bits, which
+LibAFL's stock replacement can't match in a random input (a small `NarrowCmps`
+stage adds the narrower copies). Plain havoc never found the demo's 32-bit
+magic value in 20 s; with that stage it takes under a second, every time.
+
+The engine is built by `cargo-kfuzz` itself, not cargo-fuzz: `init` writes a
+`kfuzz-libafl` cargo profile that puts coverage instrumentation on the crate
+under test, `kfuzz` and the fuzz crate only, and `fuzz --engine libafl` builds
+all targets in one `cargo build --profile kfuzz-libafl -Zprofile-rustflags`
+(toolchain from `--fuzz-cmd`, `+nightly` by default). Under cargo-fuzz the
+instrumentation flags apply to every crate, the engine included, which filled
+the coverage map with the engine's own edges and ran about 50x slower.
+**Third-party dependencies of your crate are not instrumented** (so their
+branches give no guidance); add them to the generated profile by hand if you
+need that. After changing an old `fuzz/` crate, run `cargo kfuzz init` again
+(it now has a `libfuzzer` and a `libafl` feature). `reach` checks still use
+the libFuzzer build over the shared corpus. Not a speed win yet: on the demo's
+trivial `check_midpoint`, libFuzzer does about 770k execs/s and `kfuzz-libafl`
+about 240k.
+
 ## Status
 
 Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
@@ -160,7 +186,8 @@ Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 27 unit tests and 20 integration tests (the parallel `fuzz` and `triage` runners against a fake fuzzer and a fake Kani: timing, the job cap, summaries, merged results, interrupts) pass, and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. Parallel `fuzz` and `triage` were run with real cargo-fuzz and Kani on the demo (three harnesses at once, including a simultaneous rebuild; same verdicts as sequential, about half the wall time). |
+| `cargo-kfuzz` | 32 unit tests and 28 integration tests (the parallel `fuzz` and `triage` runners against a fake fuzzer and a fake Kani: timing, the job cap, summaries, merged results, interrupts; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate) pass, and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. Parallel `fuzz` and `triage` were run with real cargo-fuzz and Kani on the demo (three harnesses at once, including a simultaneous rebuild; same verdicts as sequential, about half the wall time). |
+| `kfuzz-libafl` | 14 unit tests (command line, file naming and corpus writing, compare narrowing). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the proved harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort), or `reach` with this engine's corpus beyond the demo. |
 | `kfuzz` runtime | 3 unit tests (playback layout decoding). Seed transfer is verified end to end for `[u8; N]` inputs: Kani's counterexample for `check_header` and the `assist` seed for `check_rle` crash their fuzz targets when replayed from the corpus. The layout for tuples, `Option`, `bool` and `char` is still assumed, not checked against real playback output. |
 | `kfuzz-macros` | compiles (syn 2). 21 unit tests check the expansion for both builds (generated items and their `cfg`s, Kani attributes, parameter order, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated non-Kani code under `deny(warnings)`. The `cfg(kani)` half can only be checked for shape in tests; it was run for real on the demo. |
 | Kani flags and parser | `DEFAULT_KANI_ARGS` and `DEFAULT_ASSIST_ARGS` work unchanged on 0.67.0, and a command-line `--unwind` does override `#[kani::unwind]`. The parser handles check records, concrete playback and unwinding progress. Unstable flag names do change between Kani releases, so recheck after upgrading. |
@@ -193,7 +220,8 @@ Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
 
 ## Roadmap
 
-1. **Real directed scheduling (LibAFL).** Map `targets.txt` lines to coverage
+1. **Real directed scheduling (LibAFL).** The engine exists now (see Engines);
+   what's missing is the steering. Map `targets.txt` lines to coverage
    edges via debug info. Compute function-level distance to targets from a call
    graph extracted from LLVM IR (`--emit=llvm-ir`). Use an AFLGo-style power
    schedule that favors seeds nearer the targets. ISP RAS's LibAFL-DiFuzz is a

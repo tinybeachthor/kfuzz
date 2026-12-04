@@ -10,3 +10,6 @@ description = "Kani triage -> solver-seeded, target-scoped fuzzing"
 [[bin]]
 name = "cargo-kfuzz"
 path = "src/main.rs"
+
+[dev-dependencies]
+toml = "0.8"

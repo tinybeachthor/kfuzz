@@ -19,7 +19,7 @@ fn panic_message(f: impl FnOnce()) -> Option<String> {
     r.err().map(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
 }
 
-// The panic hook is process-wide, so tests that use `panic_message` take turns.
+// The panic hook is process-wide, and `SEEN` is shared, so such tests take turns.
 static HOOK: Mutex<()> = Mutex::new(());
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     HOOK.lock().unwrap_or_else(|e| e.into_inner())
@@ -168,6 +168,7 @@ fn run(entry: fn(&mut Input<'_>), bytes: &[u8]) {
 
 #[test]
 fn the_harness_decodes_inputs_in_parameter_order_little_endian() {
+    let _l = lock(); // SEEN is shared: tests that read it take turns
     // Serialized exactly as Kani's playback lists the values: a (4 bytes LE), b, c.
     let seed = [[0x78, 0x56, 0x34, 0x12].as_slice(), &[9], &[1]].concat();
     let before = SEEN.lock().unwrap().len();
@@ -178,6 +179,7 @@ fn the_harness_decodes_inputs_in_parameter_order_little_endian() {
 
 #[test]
 fn inputs_outside_the_precondition_are_discarded_not_reported() {
+    let _l = lock(); // SEEN is shared: tests that read it take turns
     // b == 0 violates `requires(b != 0)`. The harness must drop the input silently
     // (Kani assumes the precondition away too) rather than reach the wrapper's check.
     let before = SEEN.lock().unwrap().len();
@@ -188,6 +190,7 @@ fn inputs_outside_the_precondition_are_discarded_not_reported() {
 
 #[test]
 fn short_inputs_are_zero_padded_and_still_run() {
+    let _l = lock(); // SEEN is shared: tests that read it take turns
     let before = SEEN.lock().unwrap().len();
     run(proofs::check_record, &[5, 0, 0, 0, 3]); // c is missing: false
     assert_eq!(SEEN.lock().unwrap()[before..], [(5, 3, false)]);

@@ -217,7 +217,9 @@ pub fn measure(root: &Path, fuzz_cmd: &[String], harness: &str, scratch: &Path) 
     };
 
     // 2. Coverage over the inputs that run to completion.
-    let good_dir_s = good_dir.to_string_lossy().into_owned();
+    // `cargo fuzz` runs inside `root`, so a path relative to our own directory
+    // (`--root demo` makes the scratch dir `demo/.kfuzz/...`) would not resolve there.
+    let good_dir_s = std::path::absolute(&good_dir).unwrap_or(good_dir.clone()).to_string_lossy().into_owned();
     let cov = proc::run(fuzz(&["coverage", harness, &good_dir_s]), TOOL_TIMEOUT, GRACE).map_err(interrupted)?;
     if !cov.success {
         return unavailable(format!("`{} coverage {harness}` failed:\n{}", fuzz_cmd.join(" "), tail(&cov.output)));
