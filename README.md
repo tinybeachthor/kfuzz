@@ -175,9 +175,59 @@ the coverage map with the engine's own edges and ran about 50x slower.
 branches give no guidance); add them to the generated profile by hand if you
 need that. After changing an old `fuzz/` crate, run `cargo kfuzz init` again
 (it now has a `libfuzzer` and a `libafl` feature). `reach` checks still use
-the libFuzzer build over the shared corpus. Not a speed win yet: on the demo's
+the libFuzzer build over the shared corpus. Not a speed win: on the demo's
 trivial `check_midpoint`, libFuzzer does about 770k execs/s and `kfuzz-libafl`
 about 240k.
+
+**The gradient stage.** cmplog and input-to-state only help when a constant from
+the comparison appears in the input. For `13 * x + 7 == K` it doesn't, and
+neither libFuzzer nor LibAFL's havoc will ever guess it. After the input-to-state
+stage, `GradientStage` takes each corpus entry once and picks comparisons it
+reaches but has never seen satisfied (a bandit decides which). It then probes
+which input bytes move the compared operands and classifies the landscape:
+
+- *linear* (exact modulo 2^width, odd multipliers included): solved directly by
+  2-adic elimination, usually in a few dozen executions;
+- *smooth*: coordinate descent with doubling steps and bisection;
+- *bit-smooth*: descent by bit flips;
+- *hash-like* (flipping one input bit flips about half the operand's bits):
+  given up on at once, so a checksum does not eat the budget.
+
+Every probe goes through the fuzzer's own evaluation, so probes that find new
+coverage join the corpus and crashes are recorded. The solver prefers steps that
+keep the earlier comparisons on the path satisfied, but cmplog has no order
+across sites, so it can only check that the target comparison is still
+reached. The stage prints a one-line summary at the end of a run (targets
+tried, solved by method, handed off by reason). `-gradient=0` turns it off.
+Only integer compares exist (sancov traces no float compares), and the
+operand must depend on the input bytes (not on a hash of them).
+
+**Benchmark** (`scripts/bench-engines.sh`, harnesses in `bench/`; empty corpus,
+20 s budget, 5 seeds, macOS arm64; each cell is seeds that found the bug /
+median seconds):
+
+| harness | what guards the bug | libFuzzer (value profile) | LibAFL, no gradient | LibAFL + gradient |
+|---|---|---|---|---|
+| `check_affine` | `13*x + 7 == K` | 0/5 | 0/5 | **5/5**, under 0.1 s |
+| `check_scaled` | `len*12 + off == 5000` | 5/5, 0.4 s | 5/5, 0.9 s | 5/5, under 0.1 s |
+| `check_assembled` | bytes assembled, xor, `== K` | 5/5, 0.2 s | 5/5, under 0.1 s | 5/5, under 0.1 s |
+| `check_xored` | rotate, xor, `== K` | 5/5, 0.4 s | 5/5, under 0.1 s | 5/5, under 0.1 s |
+| `check_checksum` | CRC32 of the input `== K` | 0/5 | 0/5 | 0/5 |
+
+Read this carefully. Only `check_affine` separates the engines: it is the one
+case the stage was designed for, and the stage solves it every time. LLVM folds
+`rotate`/`xor` against a constant into a plain equality, so `check_assembled` and
+`check_xored` are just input-to-state cases and every engine solves them; times
+near zero are process start-up. The CRC32 case is unsolved by all three, as
+intended (the stage classifies it and moves on). These are five small
+harnesses written to exercise the stage, not a sample of real code. Time to first
+crash is not throughput: the LibAFL engine runs about 3x fewer executions per
+second than libFuzzer on trivial targets.
+
+**Default engine stays `libfuzzer`.** The evidence for switching is one
+synthetic harness, the engine is slower per execution, it was only run on
+macOS, and `reach` still uses libFuzzer. Use `--engine libafl` when the bug is
+guarded by arithmetic on input fields.
 
 ## Status
 
@@ -187,7 +237,7 @@ Verified on macOS (arm64) with Kani 0.67.0, cargo-fuzz 0.13.2 and nightly
 | piece | state |
 |---|---|
 | `cargo-kfuzz` | 32 unit tests and 28 integration tests (the parallel `fuzz` and `triage` runners against a fake fuzzer and a fake Kani: timing, the job cap, summaries, merged results, interrupts; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate) pass, and clippy is clean. `init`, `triage`, `fuzz` and `assist` all run against real Kani and cargo-fuzz on the demo. Beyond tests, the process handling was checked with real Kani: timeout, `cargo-kfuzz` killed mid-run (SIGTERM, SIGHUP) and a killed `assist` restoring the source. Parallel `fuzz` and `triage` were run with real cargo-fuzz and Kani on the demo (three harnesses at once, including a simultaneous rebuild; same verdicts as sequential, about half the wall time). |
-| `kfuzz-libafl` | 14 unit tests (command line, file naming and corpus writing, compare narrowing). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the proved harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort), or `reach` with this engine's corpus beyond the demo. |
+| `kfuzz-libafl` | 40 unit tests (command line, file naming and corpus writing, compare narrowing, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the proved harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort), or `reach` with this engine's corpus beyond the demo. |
 | `kfuzz` runtime | 3 unit tests (playback layout decoding). Seed transfer is verified end to end for `[u8; N]` inputs: Kani's counterexample for `check_header` and the `assist` seed for `check_rle` crash their fuzz targets when replayed from the corpus. The layout for tuples, `Option`, `bool` and `char` is still assumed, not checked against real playback output. |
 | `kfuzz-macros` | compiles (syn 2). 21 unit tests check the expansion for both builds (generated items and their `cfg`s, Kani attributes, parameter order, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated non-Kani code under `deny(warnings)`. The `cfg(kani)` half can only be checked for shape in tests; it was run for real on the demo. |
 | Kani flags and parser | `DEFAULT_KANI_ARGS` and `DEFAULT_ASSIST_ARGS` work unchanged on 0.67.0, and a command-line `--unwind` does override `#[kani::unwind]`. The parser handles check records, concrete playback and unwinding progress. Unstable flag names do change between Kani releases, so recheck after upgrading. |
