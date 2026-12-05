@@ -19,6 +19,8 @@ const SANCOV: &[&str] = &[
     "-Ccodegen-units=1",
 ];
 
+use crate::auto::{Arg, Target, GENERATED_MARK};
+
 /// Name of the cargo profile `--engine libafl` builds with.
 pub const LIBAFL_PROFILE: &str = "kfuzz-libafl";
 
@@ -65,9 +67,108 @@ pub fn fuzz_target(path: &str, source_file: &str) -> String {
     )
 }
 
+/// The `let` statements that decode `args` from `input` (named `<prefix>0`, `<prefix>1`, ...),
+/// and the argument list to call with. No type is ever written: the call fixes each one.
+fn bindings(prefix: &str, input: &str, args: &[Arg], indent: &str) -> (String, String) {
+    let (mut lets, mut call) = (String::new(), Vec::new());
+    for (i, a) in args.iter().enumerate() {
+        let v = format!("{prefix}{i}");
+        let (decl, passed) = match *a {
+            Arg::Owned => (format!("let {v} = {input}.any();"), v.clone()),
+            Arg::Ref { mutable: false } => (format!("let {v} = {input}.any();"), format!("&{v}")),
+            Arg::Ref { mutable: true } => (format!("let mut {v} = {input}.any();"), format!("&mut {v}")),
+            Arg::RefSlice { mutable: false } => (format!("let {v}: Vec<_> = {input}.any();"), format!("&{v}")),
+            Arg::RefSlice { mutable: true } => (format!("let mut {v}: Vec<_> = {input}.any();"), format!("&mut {v}")),
+            Arg::RefStr => (format!("let {v}: String = {input}.any();"), format!("&{v}")),
+        };
+        lets.push_str(&format!("{indent}{decl}\n"));
+        call.push(passed);
+    }
+    (lets, call.join(", "))
+}
+
+/// The fuzz target of an auto-harness for `t`, a function of crate `krate`.
+pub fn auto_target(krate: &str, t: &Target) -> String {
+    let (lets, call) = bindings("a", "input", &t.args, "    ");
+    let target = format!("{krate}::{}", t.path);
+    // The precondition takes its arguments by value, so it gets a second decoding of the
+    // same bytes: no `Clone` needed, and the arguments it sees are the ones `f` gets.
+    let pre = t.pre.as_ref().map_or(String::new(), |p| {
+        let (plets, pcall) = bindings("p", "again", &t.args, "        ");
+        format!("    {{\n        let mut again = kfuzz::Input::new(data);\n{plets}        if !{krate}::{p}({pcall}) {{\n            return; // outside the precondition: not a valid input\n        }}\n    }}\n")
+    });
+    let body = if t.expect_panic {
+        format!("    // a panic is expected here (`# Panics` in the docs, or `expect_panic` in kfuzz.toml)\n    kfuzz::rt::expecting_panic(|| {{\n        let _ = std::hint::black_box({target}({call}));\n    }});\n")
+    } else {
+        format!("    let _ = std::hint::black_box({target}({call}));\n")
+    };
+    format!(
+        "#![cfg_attr(not(feature = \"libafl\"), no_main)]\n\
+         #![allow(unused_mut, unused_variables, unreachable_code)]\n\
+         {GENERATED_MARK} for {target}.\n\
+         // Do not edit: `cargo kfuzz init` rewrites it.\n\
+         #[allow(dead_code)]\n\
+         fn run(data: &[u8]) {{\n\
+         {pre}    let mut input = kfuzz::Input::new(data);\n\
+         {lets}{body}\
+         }}\n\n\
+         #[cfg(not(feature = \"libafl\"))]\n\
+         libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));\n\n\
+         #[cfg(feature = \"libafl\")]\n\
+         fn main() {{\n    kfuzz_libafl::main(run)\n}}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(args: Vec<Arg>, pre: Option<&str>, expect_panic: bool) -> Target {
+        Target { path: "m::f".into(), name: "auto_m__f".into(), args, pre: pre.map(String::from), expect_panic }
+    }
+
+    #[test]
+    fn an_auto_target_decodes_each_argument_and_lets_the_call_fix_its_type() {
+        let s = auto_target("my_crate", &target(vec![Arg::Owned, Arg::Ref { mutable: false }, Arg::Ref { mutable: true }, Arg::RefSlice { mutable: false }, Arg::RefStr], None, false));
+        assert!(s.starts_with("#![cfg_attr(not(feature = \"libafl\"), no_main)]"));
+        assert!(s.contains(GENERATED_MARK) && s.contains("my_crate::m::f."));
+        for want in [
+            "let a0 = input.any();",
+            "let a1 = input.any();",
+            "let mut a2 = input.any();",
+            "let a3: Vec<_> = input.any();",
+            "let a4: String = input.any();",
+            "std::hint::black_box(my_crate::m::f(a0, &a1, &mut a2, &a3, &a4))",
+            "libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));",
+            "kfuzz_libafl::main(run)",
+        ] {
+            assert!(s.contains(want), "missing `{want}` in\n{s}");
+        }
+        assert!(!s.contains("expecting_panic") && !s.contains("__kfuzz_pre_"), "{s}");
+    }
+
+    #[test]
+    fn mutable_slices_and_no_arguments() {
+        let s = auto_target("c", &target(vec![Arg::RefSlice { mutable: true }], None, false));
+        assert!(s.contains("let mut a0: Vec<_> = input.any();") && s.contains("c::m::f(&mut a0)"), "{s}");
+        let s = auto_target("c", &target(vec![], None, false));
+        assert!(s.contains("c::m::f()"), "{s}");
+    }
+
+    #[test]
+    fn a_precondition_helper_filters_the_input_before_the_call() {
+        let s = auto_target("c", &target(vec![Arg::Owned, Arg::RefStr], Some("m::__kfuzz_pre_f"), false));
+        let (again, helper, call) = (s.find("kfuzz::Input::new(data)").unwrap(), s.find("c::m::__kfuzz_pre_f(p0, &p1)").unwrap(), s.find("black_box(c::m::f(a0, &a1))").unwrap());
+        assert!(again < helper && helper < call, "{s}");
+        assert!(s.contains("let p1: String = again.any();") && s.contains("return;"), "{s}");
+    }
+
+    #[test]
+    fn expected_panics_run_under_the_runtime_helper() {
+        let s = auto_target("c", &target(vec![Arg::Owned], None, true));
+        assert!(s.contains("kfuzz::rt::expecting_panic(|| {"), "{s}");
+        assert!(s.contains("black_box(c::m::f(a0))"), "{s}");
+    }
 
     fn sample() -> String {
         cargo_toml(

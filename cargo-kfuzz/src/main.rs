@@ -1,8 +1,11 @@
-//! cargo-kfuzz: comparison-aware fuzzing of the functions you mark with `#[kfuzz::harness]`.
+//! cargo-kfuzz: comparison-aware fuzzing of a crate's public functions and of the
+//! functions you mark with `#[kfuzz::harness]`.
 //!
-//!   cargo kfuzz init                      generate fuzz/ targets from #[kfuzz::harness] fns
-//!   cargo kfuzz fuzz                      fuzz every harness
+//!   cargo kfuzz init                      generate fuzz/ targets: your #[kfuzz::harness] fns,
+//!                                         plus one auto-harness per public function kfuzz can feed
+//!   cargo kfuzz fuzz                      fuzz every target
 
+mod auto;
 mod discover;
 mod fuzzout;
 mod gen;
@@ -21,7 +24,12 @@ usage: cargo kfuzz <init|fuzz> [options]
 
 options:
   --root DIR            crate root (default: .)
-  --harness NAME        only this harness
+  --harness NAME        only this harness: its name, `module::name`, or for an
+                        auto-harness the function's path (`parse::header`)
+  --no-auto             init: only the #[kfuzz::harness] functions, no auto-harnesses
+                        (auto-harnesses read rustdoc's JSON, which needs a nightly
+                        toolchain and a library target; skips and expected panics are
+                        configured in kfuzz.toml)
   --fuzz-time SECS      fuzzing budget per harness (default: 300)
   -j, --jobs N          harnesses to run at once (default: all CPUs);
                         1 = one at a time, with live fuzzer output
@@ -40,6 +48,7 @@ struct Opts {
     jobs: Option<usize>,
     fuzz_cmd: Vec<String>,
     engine: Engine,
+    auto: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +69,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         jobs: None,
         fuzz_cmd: split("cargo +nightly fuzz"),
         engine: Engine::Libfuzzer,
+        auto: true,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -78,6 +88,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--timeout" | "--all" | "--no-reach" | "--kani-args" | "--assist-args" => {
                 return Err(format!("{a} belonged to the Kani pipeline, which has been removed"));
             }
+            "--no-auto" => o.auto = false,
             "--fuzz-cmd" => o.fuzz_cmd = split(&val(a)?),
             "--engine" => {
                 o.engine = match val(a)?.as_str() {
@@ -128,17 +139,42 @@ fn corpus_dir(o: &Opts, harness: &str) -> PathBuf {
     o.root.join("fuzz").join("corpus").join(harness)
 }
 
-fn selected(o: &Opts) -> Result<Vec<discover::Harness>, String> {
-    let all = discover::find(&o.root)?;
-    if all.is_empty() {
-        return Err("no #[kfuzz::harness] functions found under src/".into());
+/// The library's name as code refers to it (`kfuzz-demo` is `kfuzz_demo`); empty when
+/// the manifest cannot be read, which only costs `--harness` its crate-name prefix.
+fn crate_name(o: &Opts) -> String {
+    fs::read_to_string(o.root.join("Cargo.toml")).ok().and_then(|m| util::package_name(&m)).map_or(String::new(), |p| p.replace('-', "_"))
+}
+
+fn preview(names: &[String]) -> String {
+    const SHOWN: usize = 20;
+    match names.len() {
+        n if n > SHOWN => format!("{}, and {} more", names[..SHOWN].join(", "), n - SHOWN),
+        _ => names.join(", "),
     }
-    let Some(want) = &o.harness else { return Ok(all) };
-    let known: Vec<String> = all.iter().map(|h| h.name.clone()).collect();
-    // Short name or module-qualified (`proofs::check_rle`); short names are unique.
-    let hit: Vec<_> = all.into_iter().filter(|x| &x.name == want || &x.qualified() == want).collect();
+}
+
+/// Does `--harness` select the hand-written harness `h`?
+/// Short name or module-qualified (`proofs::check_rle`); short names are unique.
+fn wants_hand(o: &Opts, h: &discover::Harness) -> bool {
+    o.harness.as_ref().is_none_or(|w| &h.name == w || &h.qualified() == w)
+}
+
+/// Names of the fuzz targets to run: the `#[kfuzz::harness]` functions found under
+/// `src/`, then the auto-harnesses `init` recorded; `--harness` narrows them.
+fn selected(o: &Opts) -> Result<Vec<String>, String> {
+    let hand = discover::find(&o.root)?;
+    let auto = auto::read_list(&o.root);
+    let mut known: Vec<String> = hand.iter().map(|h| h.name.clone()).collect();
+    known.extend(auto.iter().map(|a| a.name.clone()));
+    if known.is_empty() {
+        return Err("no fuzz targets: add #[kfuzz::harness] functions under src/, or run `cargo kfuzz init` to generate auto-harnesses".into());
+    }
+    let Some(want) = &o.harness else { return Ok(known) };
+    let krate = crate_name(o);
+    let mut hit: Vec<String> = hand.iter().filter(|h| wants_hand(o, h)).map(|h| h.name.clone()).collect();
+    hit.extend(auto.iter().filter(|a| auto::matches(want, &krate, &a.name, &a.path)).map(|a| a.name.clone()));
     if hit.is_empty() {
-        return Err(format!("no harness named `{want}`; found: {}", known.join(", ")));
+        return Err(format!("no harness named `{want}`; found: {}", preview(&known)));
     }
     Ok(hit)
 }
@@ -150,24 +186,95 @@ fn init(o: &Opts) -> Result<(), String> {
     let manifest = fs::read_to_string(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
     let pkg = util::package_name(&manifest).ok_or("no [package] name in Cargo.toml")?;
     let krate = pkg.replace('-', "_");
-    let harnesses = selected(o)?;
+
+    let all_hand = discover::find(&o.root)?;
+    let found = if o.auto {
+        let cfg = auto::Config::load(&o.root)?;
+        let json = auto::run_rustdoc(&o.root, &toolchain(o), &pkg)?;
+        let doc = auto::load(&json)?;
+        let has_harness: Vec<String> = all_hand.iter().map(|h| h.target.clone()).filter(|t| !t.is_empty()).collect();
+        auto::discover(&doc, &cfg, &has_harness)
+    } else {
+        auto::Found::default()
+    };
+    let hand: Vec<discover::Harness> = all_hand.into_iter().filter(|h| wants_hand(o, h)).collect();
+    let targets: Vec<auto::Target> = found
+        .targets
+        .into_iter()
+        .filter(|t| o.harness.as_ref().is_none_or(|w| auto::matches(w, &krate, &t.name, &t.path)))
+        .collect();
+    if let Some(clash) = targets.iter().find(|t| hand.iter().any(|h| h.name == t.name)) {
+        return Err(format!("the harness name `{}` is also the name kfuzz gives the auto-harness for `{}`: rename the harness", clash.name, clash.path));
+    }
+    if hand.is_empty() && targets.is_empty() {
+        for s in &found.skipped {
+            println!("  skip   {}: {}", s.path, s.reason);
+        }
+        return Err(match &o.harness {
+            Some(w) => format!("no harness named `{w}`"),
+            None if o.auto => format!("no fuzz targets: no #[kfuzz::harness] functions, and none of the {} public function(s) of `{pkg}` can be fed by kfuzz (see the skipped list above)", found.skipped.len()),
+            None => "no #[kfuzz::harness] functions found under src/ (without --no-auto there are auto-harnesses for public functions)".into(),
+        });
+    }
 
     let fuzz = o.root.join("fuzz");
-    fs::create_dir_all(fuzz.join("fuzz_targets")).map_err(|e| e.to_string())?;
+    let targets_dir = fuzz.join("fuzz_targets");
+    fs::create_dir_all(&targets_dir).map_err(|e| e.to_string())?;
+    remove_stale_auto_targets(&targets_dir);
 
     let mut names = Vec::new();
-    for h in &harnesses {
+    for h in &hand {
         let path = if h.module.is_empty() { format!("{krate}::{}", h.name) } else { format!("{krate}::{}::{}", h.module, h.name) };
         let target = gen::fuzz_target(&path, &h.file.display().to_string());
-        fs::write(fuzz.join("fuzz_targets").join(format!("{}.rs", h.name)), target).map_err(|e| e.to_string())?;
+        fs::write(targets_dir.join(format!("{}.rs", h.name)), target).map_err(|e| e.to_string())?;
         fs::create_dir_all(corpus_dir(o, &h.name)).map_err(|e| e.to_string())?;
         names.push(h.name.clone());
         println!("  target {path}");
     }
+    for t in &targets {
+        fs::write(targets_dir.join(format!("{}.rs", t.name)), gen::auto_target(&krate, t)).map_err(|e| e.to_string())?;
+        fs::create_dir_all(corpus_dir(o, &t.name)).map_err(|e| e.to_string())?;
+        names.push(t.name.clone());
+        let note = match (t.expect_panic, t.pre.is_some()) {
+            (true, true) => "  (panics expected, precondition filtered)",
+            (true, false) => "  (panics expected)",
+            (false, true) => "  (precondition filtered)",
+            (false, false) => "",
+        };
+        println!("  auto   {krate}::{}{note}", t.path);
+    }
+    if o.auto {
+        auto::write_list(&o.root, &targets)?;
+    } else {
+        auto::clear_list(&o.root);
+    }
+    for s in &found.skipped {
+        println!("  skip   {}: {}", s.path, s.reason);
+    }
     let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &names);
     fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
-    println!("wrote {} fuzz target(s) to {}", harnesses.len(), fuzz.display());
+    println!(
+        "wrote {} fuzz target(s) to {}: {} hand-written, {} auto ({} public function(s) skipped)",
+        hand.len() + targets.len(),
+        fuzz.display(),
+        hand.len(),
+        targets.len(),
+        found.skipped.len()
+    );
     Ok(())
+}
+
+/// Auto-harness targets of an earlier `init`: functions since removed, or `--no-auto`. Only
+/// files carrying the generated mark go, so a hand-written target named `auto_*` stays.
+fn remove_stale_auto_targets(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let is_auto = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("auto_") && n.ends_with(".rs"));
+        if is_auto && fs::read_to_string(&p).is_ok_and(|t| t.contains(auto::GENERATED_MARK)) {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- fuzz
@@ -201,7 +308,7 @@ fn fuzz(o: &Opts) -> Result<i32, String> {
     if o.fuzz_cmd.is_empty() {
         return Err("--fuzz-cmd is empty".into());
     }
-    let jobs: Vec<FuzzJob> = selected(o)?.into_iter().map(|h| FuzzJob { name: h.name }).collect();
+    let jobs: Vec<FuzzJob> = selected(o)?.into_iter().map(|name| FuzzJob { name }).collect();
 
     if o.engine == Engine::Libafl && !jobs.is_empty() {
         build_libafl(o, &jobs)?;

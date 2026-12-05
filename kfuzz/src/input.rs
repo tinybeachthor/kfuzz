@@ -60,6 +60,35 @@ mod tests {
     }
 
     #[test]
+    fn vec_string_and_box_decode_a_length_byte_then_the_elements() {
+        let seed = [3u8, 1, 2, 3, /* String */ 2, b'h', b'i', /* Box<[u16]> */ 1, 5, 0, /* Box<u8> */ 9];
+        let mut input = Input::new(&seed);
+        assert_eq!(input.any::<Vec<u8>>(), [1, 2, 3]);
+        assert_eq!(input.any::<String>(), "hi");
+        assert_eq!(&*input.any::<Box<[u16]>>(), &[5]);
+        assert_eq!(*input.any::<Box<u8>>(), 9);
+        assert_eq!(input.remaining(), 0);
+    }
+
+    #[test]
+    fn lengths_are_capped_and_short_input_pads_with_zeros() {
+        let seed = [255u8; 3];
+        let v = Input::new(&seed).any::<Vec<u8>>();
+        assert_eq!(v.len(), crate::MAX_LEN);
+        assert_eq!(&v[..2], [255, 255]);
+        assert!(v[2..].iter().all(|&b| b == 0));
+        // an empty input is an empty vec and an empty string
+        assert!(Input::new(&[]).any::<Vec<u32>>().is_empty());
+        assert_eq!(Input::new(&[]).any::<String>(), "");
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_not_rejected() {
+        let s = Input::new(&[3, b'a', 0xff, b'b']).any::<String>();
+        assert_eq!(s, "a\u{fffd}b");
+    }
+
+    #[test]
     fn compound_types() {
         let seed = [1u8, 7, 0, 0, 0, 9, 9];
         let mut input = Input::new(&seed);

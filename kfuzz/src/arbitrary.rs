@@ -7,7 +7,15 @@ use crate::Input;
 /// - integers and floats: `size_of::<T>()` little-endian bytes;
 /// - `bool`: one byte (0 is false, anything else true);
 /// - arrays and tuples: their elements in order;
-/// - `Option<T>`: a `bool` tag, then `T` if `Some`.
+/// - `Option<T>`: a `bool` tag, then `T` if `Some`;
+/// - `Vec<T>`, `Box<[T]>`: one length byte (capped at [`MAX_LEN`]), then that many
+///   elements. `String`: the same, over bytes, decoded as UTF-8 with invalid
+///   sequences replaced. Anything after a variable-length value starts at a
+///   position that depends on its length;
+/// - `Box<T>`: just `T`;
+/// - structs: their fields in order; enums: one tag byte (the variant is the tag
+///   modulo the number of variants), then that variant's fields. Derive it with
+///   `#[derive(kfuzz::Arbitrary)]`.
 pub trait Arbitrary: Sized {
     fn arbitrary(input: &mut Input<'_>) -> Self;
 }
@@ -54,6 +62,41 @@ impl<T: Arbitrary> Arbitrary for Option<T> {
         } else {
             None
         }
+    }
+}
+
+/// The longest `Vec`, `String` or boxed slice decoded from a length byte.
+pub const MAX_LEN: usize = 64;
+
+/// Reads a length byte, capped at [`MAX_LEN`].
+pub fn length(input: &mut Input<'_>) -> usize {
+    usize::from(input.bytes::<1>()[0]).min(MAX_LEN)
+}
+
+impl<T: Arbitrary> Arbitrary for Vec<T> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        let n = length(input);
+        (0..n).map(|_| T::arbitrary(input)).collect()
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Box<[T]> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        Vec::<T>::arbitrary(input).into_boxed_slice()
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Box<T> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        Box::new(T::arbitrary(input))
+    }
+}
+
+impl Arbitrary for String {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        let n = length(input);
+        let bytes: Vec<u8> = (0..n).map(|_| u8::arbitrary(input)).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 

@@ -185,7 +185,7 @@ fn init_writes_a_crate_that_builds_for_both_engines() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("Cargo.toml"), "[package]\nname = \"my-crate\"\nversion = \"0.1.0\"\n\n[dependencies]\nkfuzz = { path = \"../kfuzz\" }\n").unwrap();
     fs::write(root.join("src/proofs.rs"), "#[kfuzz::harness(crate::f)]\nfn check_f() {}\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz")).arg("init").arg("--root").arg(&root).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz")).arg("init").arg("--no-auto").arg("--root").arg(&root).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 
     let toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).unwrap();

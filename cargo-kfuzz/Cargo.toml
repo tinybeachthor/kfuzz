@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "Comparison-aware fuzzing of kfuzz harnesses"
 
-# std only, on purpose: easy to build anywhere.
 [dependencies]
+# Auto-harnesses read rustdoc's JSON. `rustdoc-types` is pinned to the format version
+# the nightly writes (see `auto::FORMAT_VERSION`); a newer nightly needs a newer pin.
+rustdoc-types = "=0.61.0"
+serde_json = "1"
+toml = "0.8"
 
 [[bin]]
 name = "cargo-kfuzz"
 path = "src/main.rs"
-
-[dev-dependencies]
-toml = "0.8"

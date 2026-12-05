@@ -288,7 +288,7 @@ fn errors_before_any_fuzzing_exit_one() {
     fs::write(p.root.join("src/proofs.rs"), "pub fn f() {}\n").unwrap();
     let (c, t) = code(&p, &["--jobs", "2"]);
     assert_eq!(c, Some(1), "{t}");
-    assert!(t.contains("no #[kfuzz::harness] functions found"), "{t}");
+    assert!(t.contains("no fuzz targets") && t.contains("#[kfuzz::harness]") && t.contains("cargo kfuzz init"), "{t}");
 }
 
 #[test]

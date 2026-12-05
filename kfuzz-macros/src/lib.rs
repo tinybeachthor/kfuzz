@@ -222,6 +222,82 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
 }
 
 // ---------------------------------------------------------------------------
+// #[derive(kfuzz::Arbitrary)]
+// ---------------------------------------------------------------------------
+
+#[proc_macro_derive(Arbitrary)]
+pub fn derive_arbitrary(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as syn::DeriveInput);
+    expand_arbitrary(input).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// An expression that builds `path` (a struct or an enum variant) from the input.
+fn construct(path: TokenStream2, fields: &syn::Fields) -> TokenStream2 {
+    let draw = quote!(::kfuzz::Arbitrary::arbitrary(__kfuzz_input));
+    match fields {
+        syn::Fields::Unit => quote!(#path),
+        syn::Fields::Unnamed(f) => {
+            let draws = f.unnamed.iter().map(|_| &draw);
+            quote!(#path(#(#draws),*))
+        }
+        syn::Fields::Named(f) => {
+            let names = f.named.iter().map(|f| &f.ident);
+            let draws = f.named.iter().map(|_| &draw);
+            quote!(#path { #(#names: #draws),* })
+        }
+    }
+}
+
+fn expand_arbitrary(input: syn::DeriveInput) -> syn::Result<TokenStream2> {
+    let name = &input.ident;
+    let body = match &input.data {
+        syn::Data::Struct(s) => construct(quote!(#name), &s.fields),
+        syn::Data::Enum(e) => {
+            if e.variants.is_empty() {
+                return Err(syn::Error::new(input.ident.span(), "kfuzz: cannot derive Arbitrary for an enum with no variants"));
+            }
+            let count = e.variants.len();
+            let n = proc_macro2::Literal::usize_unsuffixed(count);
+            let arms = e.variants.iter().enumerate().map(|(i, v)| {
+                let vname = &v.ident;
+                let build = construct(quote!(#name::#vname), &v.fields);
+                // the last arm is the catch-all, so the match is exhaustive
+                if i + 1 == count {
+                    quote!(_ => #build)
+                } else {
+                    let i = proc_macro2::Literal::usize_unsuffixed(i);
+                    quote!(#i => #build)
+                }
+            });
+            quote! {
+                let __kfuzz_tag: u8 = ::kfuzz::Arbitrary::arbitrary(__kfuzz_input);
+                match usize::from(__kfuzz_tag) % #n {
+                    #(#arms,)*
+                }
+            }
+        }
+        syn::Data::Union(_) => {
+            return Err(syn::Error::new(input.ident.span(), "kfuzz: cannot derive Arbitrary for a union"));
+        }
+    };
+
+    // every type parameter must itself be decodable
+    let mut generics = input.generics.clone();
+    for p in generics.type_params_mut() {
+        p.bounds.push(syn::parse_quote!(::kfuzz::Arbitrary));
+    }
+    let (impl_g, ty_g, where_c) = generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_g ::kfuzz::Arbitrary for #name #ty_g #where_c {
+            #[allow(clippy::match_single_binding, unused_variables)]
+            fn arbitrary(__kfuzz_input: &mut ::kfuzz::Input<'_>) -> Self {
+                #body
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests. The `#[proc_macro_attribute]` entry points can't be called outside a
 // macro invocation, but all the work happens in `expand_*`, which take and
 // return `proc_macro2` types, so they are tested directly. Whether the generated
@@ -392,6 +468,37 @@ mod tests {
         assert!(err(contract_of("", "fn f(&self) {}")).contains("methods are not supported yet"));
         assert!(err(contract_of("", "fn f((a, b): (u32, u32)) {}")).contains("parameters must be plain identifiers"));
         assert!(err(contract_of("", "fn f(_: u32) {}")).contains("parameters must be plain identifiers"));
+    }
+
+    // ---- #[derive(Arbitrary)] ------------------------------------------------
+
+    fn derived(src: &str) -> syn::Result<String> {
+        expand_arbitrary(syn::parse2(ts(src))?).map(|t| squash(&t))
+    }
+
+    #[test]
+    fn a_struct_draws_its_fields_in_order() {
+        let out = derived("struct P { a: u8, b: u16 }").unwrap();
+        assert!(out.contains("::kfuzz::Arbitrary::arbitrary(__kfuzz_input)"), "{out}");
+        assert!(out.contains("P{a:::kfuzz::Arbitrary::arbitrary(__kfuzz_input),b:::kfuzz::Arbitrary::arbitrary(__kfuzz_input)}"), "{out}");
+        let t = derived("struct T(u8, u8);").unwrap();
+        assert!(t.contains("T(::kfuzz::Arbitrary::arbitrary(__kfuzz_input),::kfuzz::Arbitrary::arbitrary(__kfuzz_input))"), "{t}");
+        assert!(derived("struct U;").unwrap().contains("{U}"));
+    }
+
+    #[test]
+    fn an_enum_reads_a_tag_byte_and_picks_a_variant_modulo_the_count() {
+        let out = derived("enum E { A, B(u8), C { x: u8 } }").unwrap();
+        assert!(out.contains("let__kfuzz_tag:u8=") && out.contains("usize::from(__kfuzz_tag)%3"), "{out}");
+        assert!(out.contains("0=>E::A") && out.contains("1=>E::B(") && out.contains("_=>E::C{x:"), "{out}");
+    }
+
+    #[test]
+    fn type_parameters_get_an_arbitrary_bound_and_unsupported_items_are_refused() {
+        let out = derived("struct W<T> { v: T }").unwrap();
+        assert!(out.contains("impl<T:::kfuzz::Arbitrary>::kfuzz::ArbitraryforW<T>"), "{out}");
+        assert!(derived("enum Never {}").unwrap_err().to_string().contains("no variants"));
+        assert!(derived("union U { a: u8 }").unwrap_err().to_string().contains("union"));
     }
 
     // ---- #[harness] argument parsing ---------------------------------------

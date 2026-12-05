@@ -5,11 +5,11 @@
 //! arguments, in parameter order, using the byte layout documented on [`Arbitrary`].
 
 #[cfg(feature = "macros")]
-pub use kfuzz_macros::{contract, harness};
+pub use kfuzz_macros::{contract, harness, Arbitrary};
 
 mod arbitrary;
 mod input;
 pub mod rt;
 
-pub use arbitrary::Arbitrary;
+pub use arbitrary::{length, Arbitrary, MAX_LEN};
 pub use input::Input;
