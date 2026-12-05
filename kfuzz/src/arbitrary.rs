@@ -2,16 +2,12 @@ use crate::Input;
 
 /// Decodes a value from fuzz bytes.
 ///
-/// The layout is chosen to match what Kani's concrete playback emits for the
-/// corresponding `kani::any()` calls, so solver-found inputs replay unchanged:
+/// The layout is fixed-width and flat, so a value's bytes sit at a known offset in
+/// the input (which is what lets a solver map an operand back to input bytes):
 /// - integers and floats: `size_of::<T>()` little-endian bytes;
-/// - `bool`: one byte (Kani emits 0 or 1);
+/// - `bool`: one byte (0 is false, anything else true);
 /// - arrays and tuples: their elements in order;
 /// - `Option<T>`: a `bool` tag, then `T` if `Some`.
-///
-/// Primitives are checked against Kani's playback output. For compound types,
-/// confirm against a real playback test before relying on seed transfer, since a
-/// mismatch only weakens seeds and never causes false bug reports.
 pub trait Arbitrary: Sized {
     fn arbitrary(input: &mut Input<'_>) -> Self;
 }
@@ -36,7 +32,7 @@ impl Arbitrary for bool {
 
 impl Arbitrary for char {
     fn arbitrary(input: &mut Input<'_>) -> Self {
-        // Kani only produces valid chars; map invalid fuzz values to NUL.
+        // Not every `u32` is a `char`: map the invalid ones to NUL.
         char::from_u32(u32::arbitrary(input)).unwrap_or('\0')
     }
 }

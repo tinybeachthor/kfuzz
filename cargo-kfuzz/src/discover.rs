@@ -16,7 +16,7 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// The name Kani matches with `--exact`: module path inside the crate, without
+    /// The module-qualified name: module path inside the crate, without
     /// the crate name (`proofs::check_rle`; just `check_rle` at the crate root).
     pub fn qualified(&self) -> String {
         if self.module.is_empty() {
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn qualified_names_match_kanis_exact_form() {
+    fn qualified_names_include_the_module_path() {
         assert_eq!(h("check_rle", "proofs").qualified(), "proofs::check_rle");
         assert_eq!(h("check_rle", "a::b").qualified(), "a::b::check_rle");
         assert_eq!(h("check_rle", "").qualified(), "check_rle");

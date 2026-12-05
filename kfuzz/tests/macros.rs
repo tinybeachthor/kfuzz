@@ -1,6 +1,5 @@
 //! Behavioural tests for `#[kfuzz::contract]` and `#[kfuzz::harness]`: the code the
-//! macros generate for the non-Kani build, compiled and run. (The shape of the
-//! expansion itself, including the `cfg(kani)` half that can't run here, is
+//! macros generate, compiled and run. (The shape of the expansion itself is
 //! unit-tested in kfuzz-macros.)
 //!
 //! `deny(warnings)` is deliberate: the macros must not make user code warn.
@@ -169,7 +168,7 @@ fn run(entry: fn(&mut Input<'_>), bytes: &[u8]) {
 #[test]
 fn the_harness_decodes_inputs_in_parameter_order_little_endian() {
     let _l = lock(); // SEEN is shared: tests that read it take turns
-    // Serialized exactly as Kani's playback lists the values: a (4 bytes LE), b, c.
+    // Serialized in parameter order: a (4 bytes LE), b, c.
     let seed = [[0x78, 0x56, 0x34, 0x12].as_slice(), &[9], &[1]].concat();
     let before = SEEN.lock().unwrap().len();
     run(proofs::check_record, &seed);
@@ -181,7 +180,7 @@ fn the_harness_decodes_inputs_in_parameter_order_little_endian() {
 fn inputs_outside_the_precondition_are_discarded_not_reported() {
     let _l = lock(); // SEEN is shared: tests that read it take turns
     // b == 0 violates `requires(b != 0)`. The harness must drop the input silently
-    // (Kani assumes the precondition away too) rather than reach the wrapper's check.
+    // rather than reach the wrapper's check.
     let before = SEEN.lock().unwrap().len();
     run(proofs::check_record, &[1, 0, 0, 0, 0, 0]);
     run(proofs::check_record, &[]); // empty input decodes to all zeros: also filtered

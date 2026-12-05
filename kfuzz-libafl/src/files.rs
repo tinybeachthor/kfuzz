@@ -29,7 +29,7 @@ pub fn write_artifact(prefix: &str, kind: &str, bytes: &[u8]) -> io::Result<Path
 }
 
 /// The set of contents already in a corpus directory, by SHA-1, so inputs that came
-/// from a seed file (named `kani-...` or anything else) are not written a second time.
+/// from a seed file (however it is named) are not written a second time.
 pub fn known_contents(dir: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
     if let Ok(rd) = fs::read_dir(dir) {
@@ -94,7 +94,7 @@ mod tests {
     fn corpus_entries_are_not_duplicated_against_existing_seeds() {
         let d = tmp("corpus");
         fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("kani-0001"), [9, 9]).unwrap(); // a seed with a different name
+        fs::write(d.join("seed-0001"), [9, 9]).unwrap(); // a seed with a different name
         let mut known = known_contents(&d);
         assert!(!add_to_corpus(&d, &mut known, &[9, 9]).unwrap());
         assert!(add_to_corpus(&d, &mut known, &[1]).unwrap());
@@ -102,7 +102,7 @@ mod tests {
         let mut names: Vec<String> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names.len(), 2);
-        assert!(names.contains(&"kani-0001".to_string()));
+        assert!(names.contains(&"seed-0001".to_string()));
         fs::remove_dir_all(d).unwrap();
     }
 }

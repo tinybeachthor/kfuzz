@@ -2,10 +2,9 @@ use crate::Arbitrary;
 
 /// A flat byte stream that symbolic inputs are decoded from.
 ///
-/// Kani's concrete playback reports one byte vector per `kani::any()` call
-/// (little-endian for integers). Concatenating those vectors in call order gives a
-/// byte string that decodes, through this type, to the same values. Running out of
-/// bytes yields zeros, so every byte string is a valid input.
+/// Values are decoded in call order, little-endian for integers (see
+/// [`Arbitrary`]). Running out of bytes yields zeros, so every byte string is a
+/// valid input.
 pub struct Input<'a> {
     data: &'a [u8],
     pos: usize,
@@ -43,10 +42,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_kani_playback_layout() {
-        // What Kani's concrete playback prints for `any::<u64>()` then `any::<u16>()`:
-        //   vec![2, 58, 255, 255, 3, 18, 1, 0],   // 301283365829122ul
-        //   vec![221, 142],                        // 36573
+    fn decodes_consecutive_values_little_endian() {
+        // `any::<u64>()` then `any::<u16>()`
         let seed: Vec<u8> = [vec![2, 58, 255, 255, 3, 18, 1, 0], vec![221, 142]].concat();
         let mut input = Input::new(&seed);
         assert_eq!(input.any::<u64>(), 301_283_365_829_122);

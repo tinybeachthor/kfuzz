@@ -2,8 +2,8 @@
 //! group down afterwards. Unix only, std only (libc's `kill` and `signal` are
 //! declared directly, so there is no crate dependency).
 //!
-//! Why a group: `cargo kani` spawns `kani-driver`, `kani-compiler` and `cbmc`.
-//! Killing only the direct child would leave the solver running. The child gets
+//! Why a group: `cargo fuzz run` spawns cargo, rustc and the fuzzer itself.
+//! Killing only the direct child would leave those running. The child gets
 //! its own group (`process_group(0)`), so one `kill(-pgid, ..)` reaches all of it.
 //!
 //! The same machinery handles `cargo-kfuzz` itself being interrupted. A terminal's
@@ -237,7 +237,7 @@ fn run_impl(mut cmd: Command, timeout: Duration, grace: Duration, live: bool) ->
     let mut status: Option<ExitStatus> = None;
     let (mut timed_out, mut interrupted) = (false, false);
     // Back off from 1 ms to 50 ms: short commands (replaying one fuzz input) return
-    // promptly, long ones (Kani) aren't polled hard.
+    // promptly, long ones (a fuzzer) aren't polled hard.
     let mut nap = Duration::from_millis(1);
     loop {
         match child.try_wait() {
@@ -326,7 +326,7 @@ mod tests {
     fn timeout_kills_the_whole_group() {
         let _l = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let file = pid_file("timeout");
-        // A grandchild that would outlive its parent, like cbmc under cargo-kani.
+        // A grandchild that would outlive its parent, like the fuzzer under `cargo fuzz`.
         let script = format!("sleep 300 & echo $! > {}; wait", file.display());
         let start = Instant::now();
         let out = run(sh(&script), Duration::from_millis(500), GRACE).unwrap();

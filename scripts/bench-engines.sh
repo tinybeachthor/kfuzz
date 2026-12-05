@@ -21,9 +21,9 @@ now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
 echo "building..." >&2
 cargo build --release -p cargo-kfuzz >&2 || exit 1
 mkdir -p bench/.kfuzz
-for h in "${HARNESSES[@]}"; do printf '%s\tinconclusive\t\n' "$h"; done > bench/.kfuzz/triage.tsv
+"$KFUZZ" init --root bench >/dev/null
 # one throwaway run builds the libafl binaries
-"$KFUZZ" fuzz --root bench --engine libafl --fuzz-time 1 --no-reach -j 1 >/dev/null 2>&1
+"$KFUZZ" fuzz --root bench --engine libafl --fuzz-time 1 -j 1 >/dev/null 2>&1
 (cd bench/fuzz && cargo +nightly fuzz build >&2) || exit 1
 TRIPLE=$(rustc +nightly -vV | sed -n 's/^host: //p')
 

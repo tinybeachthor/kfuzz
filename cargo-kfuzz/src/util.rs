@@ -1,27 +1,3 @@
-use std::fs;
-use std::path::Path;
-
-/// 64-bit FNV-1a, used to name corpus files by content.
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// Writes a seed into `dir` named `<prefix>-<hash>`. Returns false if it already existed.
-pub fn write_seed(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<bool, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("{prefix}-{:016x}", fnv1a(bytes)));
-    if path.exists() {
-        return Ok(false);
-    }
-    fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(true)
-}
-
 /// Reads `[package] name = "..."` from a Cargo.toml.
 pub fn package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;

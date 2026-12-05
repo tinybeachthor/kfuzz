@@ -1,15 +1,14 @@
 //! `#[kfuzz::contract]` and `#[kfuzz::harness]`.
 //!
-//! Each macro expands twice, selected by `cfg(kani)`:
+//! - `contract` turns `requires(..)` / `ensures(..)` into runtime checks: a wrapper
+//!   with the original name and signature checks the preconditions, calls the
+//!   original body (renamed `__kfuzz_impl_<fn>`) and checks the postconditions.
+//! - `harness` generates a `fn(&mut kfuzz::Input)` fuzz entry point that decodes
+//!   the parameters from the input bytes, in order, and calls the target.
 //!
-//! | build      | `contract`                                   | `harness`                                  |
-//! |------------|----------------------------------------------|--------------------------------------------|
-//! | Kani       | `#[kani::requires]` / `#[kani::ensures]`     | `#[kani::proof_for_contract]` + `any()`    |
-//! | otherwise  | wrapper fn with runtime pre/post checks      | `fn(&mut kfuzz::Input)` fuzz entry point   |
-//!
-//! Both also emit a `__kfuzz_pre_<fn>` helper so the fuzz harness can discard
-//! inputs outside the target's precondition, which is what
-//! `proof_for_contract` does by assumption.
+//! `contract` also emits a `__kfuzz_pre_<fn>` helper so a harness can discard
+//! inputs outside the target's precondition (the fuzzing equivalent of an
+//! assumption).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -75,7 +74,7 @@ fn plain_params(func: &ItemFn) -> syn::Result<Vec<(Ident, Type)>> {
 fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> {
     let sig = &func.sig;
     if let Some(a) = &sig.asyncness {
-        return Err(syn::Error::new(a.span(), "kfuzz: async fns are not supported (Kani is sequential)"));
+        return Err(syn::Error::new(a.span(), "kfuzz: async fns are not supported yet"));
     }
     let params = plain_params(&func)?;
     let args: Vec<&Ident> = params.iter().map(|(i, _)| i).collect();
@@ -94,7 +93,7 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
     let vis = &func.vis;
     let block = &func.block;
 
-    // Runtime variants can't be `const`: the checks panic with formatted messages.
+    // The wrapper can't be `const`: the checks panic with formatted messages.
     let mut wrap_sig = sig.clone();
     wrap_sig.constness = None;
     let mut impl_sig = wrap_sig.clone();
@@ -124,17 +123,9 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
     };
 
     Ok(quote! {
-        // Kani build: hand the clauses to Kani's own contract machinery.
-        #[cfg(kani)]
-        #(#attrs)*
-        #(#[kani::requires(#requires)])*
-        #(#[kani::ensures(#ensures)])*
-        #vis #sig #block
-
-        // Fuzz/test build: same name and signature, with the clauses as runtime checks.
+        // Same name and signature as the original, with the clauses as runtime checks.
         // `ensures` closures may mention parameters only if they are Copy or references
         // (the parameters must still be usable after the call). `old(..)` is not supported yet.
-        #[cfg(not(kani))]
         #(#attrs)*
         #vis #wrap_sig {
             #( ::kfuzz::rt::check_pre(#requires, #name_text, #req_text); )*
@@ -143,7 +134,6 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
             __kfuzz_ret
         }
 
-        #[cfg(not(kani))]
         #[doc(hidden)]
         #[inline(always)]
         #[allow(non_snake_case)]
@@ -159,19 +149,17 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
 }
 
 // ---------------------------------------------------------------------------
-// #[kfuzz::harness(path::to::target [, unwind = N])]
+// #[kfuzz::harness(path::to::target)]
 // fn check_target(a: A, b: B) {}
 // ---------------------------------------------------------------------------
 
 struct HarnessArgs {
     target: Path,
-    unwind: Option<LitInt>,
 }
 
 impl Parse for HarnessArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let target: Path = input.parse()?;
-        let mut unwind = None;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -180,11 +168,14 @@ impl Parse for HarnessArgs {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
-                "unwind" => unwind = Some(input.parse()?),
-                _ => return Err(syn::Error::new(key.span(), "unknown option; expected `unwind = N`")),
+                // Kept so harnesses written for the old Kani pipeline still compile.
+                "unwind" => {
+                    input.parse::<LitInt>()?;
+                }
+                _ => return Err(syn::Error::new(key.span(), "unknown option; `unwind = N` is accepted and ignored")),
             }
         }
-        Ok(Self { target, unwind })
+        Ok(Self { target })
     }
 }
 
@@ -207,9 +198,7 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
     let types: Vec<&Type> = params.iter().map(|(_, t)| t).collect();
 
     let name = &func.sig.ident;
-    let vis = &func.vis;
     let target = &args.target;
-    let unwind = args.unwind.as_ref().map(|n| quote!(#[kani::unwind(#n)]));
 
     // path::to::f  ->  path::to::__kfuzz_pre_f
     let mut pre_path = target.clone();
@@ -220,21 +209,12 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
     last.ident = format_ident!("__kfuzz_pre_{}", last.ident);
 
     Ok(quote! {
-        #[cfg(kani)]
-        #[kani::proof_for_contract(#target)]
-        #unwind
-        #vis fn #name() {
-            #( let #idents: #types = kani::any(); )*
-            let _ = #target(#(#idents),*);
-        }
-
         /// Fuzz entry point generated by `kfuzz::harness`. Inputs are decoded in
-        /// parameter order, matching the order of `kani::any()` calls above.
-        #[cfg(not(kani))]
+        /// parameter order.
         pub fn #name(__kfuzz_input: &mut ::kfuzz::Input<'_>) {
             #( let #idents: #types = __kfuzz_input.any(); )*
             if !#pre_path(#(::core::clone::Clone::clone(&#idents)),*) {
-                return; // outside the precondition: Kani would assume this away too
+                return; // outside the precondition: not a valid input
             }
             let _ = #target(#(#idents),*);
         }
@@ -288,18 +268,12 @@ mod tests {
             .collect()
     }
 
-    fn cfg(f: &ItemFn) -> Option<String> {
-        f.attrs.iter().find(|a| a.path().is_ident("cfg")).map(|a| squash(&a.meta))
-    }
-
     fn has_attr(f: &ItemFn, path: &str) -> bool {
         f.attrs.iter().any(|a| squash(a.path()) == path)
     }
 
-    fn find<'a>(fs: &'a [ItemFn], name: &str, cfg_is: Option<&str>) -> &'a ItemFn {
-        fs.iter()
-            .find(|f| f.sig.ident == name && cfg(f).as_deref() == cfg_is)
-            .unwrap_or_else(|| panic!("no `{name}` with cfg {cfg_is:?}; have {:?}", fs.iter().map(|f| (f.sig.ident.to_string(), cfg(f))).collect::<Vec<_>>()))
+    fn find<'a>(fs: &'a [ItemFn], name: &str) -> &'a ItemFn {
+        fs.iter().find(|f| f.sig.ident == name).unwrap_or_else(|| panic!("no `{name}`; have {:?}", fs.iter().map(|f| f.sig.ident.to_string()).collect::<Vec<_>>()))
     }
 
     // ---- clause parsing ----------------------------------------------------
@@ -326,39 +300,18 @@ mod tests {
     const CLAUSES: &str = "requires(a > 0), requires(b > 0), ensures(|r: &u32| *r >= 2)";
 
     #[test]
-    fn contract_emits_one_item_per_build_plus_the_precondition_helper() {
+    fn contract_emits_the_checked_wrapper_the_original_body_and_the_precondition_helper() {
         let fs = items(contract_of(CLAUSES, F).unwrap());
-        let shape: Vec<(String, Option<String>)> = fs.iter().map(|f| (f.sig.ident.to_string(), cfg(f))).collect();
-        assert_eq!(
-            shape,
-            vec![
-                ("f".to_string(), Some("cfg(kani)".to_string())),
-                ("f".to_string(), Some("cfg(not(kani))".to_string())),
-                ("__kfuzz_impl_f".to_string(), Some("cfg(not(kani))".to_string())),
-                ("__kfuzz_pre_f".to_string(), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn kani_build_uses_kanis_own_contract_attributes() {
-        let fs = items(contract_of(CLAUSES, F).unwrap());
-        let kani = find(&fs, "f", Some("cfg(kani)"));
-        let requires: Vec<String> =
-            kani.attrs.iter().filter(|a| squash(a.path()) == "kani::requires").map(|a| squash(&a.meta)).collect();
-        assert_eq!(requires, ["kani::requires(a>0)", "kani::requires(b>0)"]);
-        assert!(kani.attrs.iter().any(|a| squash(&a.meta) == "kani::ensures(|r:&u32|*r>=2)"));
-        // the body is the user's, untouched
-        assert_eq!(squash(&kani.block), "{a+b}");
-        // the fuzz-side wrapper carries none of them
-        let wrapper = find(&fs, "f", Some("cfg(not(kani))"));
-        assert!(!has_attr(wrapper, "kani::requires") && !has_attr(wrapper, "kani::ensures"));
+        let names: Vec<String> = fs.iter().map(|f| f.sig.ident.to_string()).collect();
+        assert_eq!(names, ["f", "__kfuzz_impl_f", "__kfuzz_pre_f"]);
+        // nothing is conditional on a build flag
+        assert!(fs.iter().all(|f| !has_attr(f, "cfg")));
     }
 
     #[test]
     fn runtime_wrapper_checks_pre_then_calls_then_checks_post() {
         let fs = items(contract_of(CLAUSES, F).unwrap());
-        let body = squash(&find(&fs, "f", Some("cfg(not(kani))")).block);
+        let body = squash(&find(&fs, "f").block);
         let (a, b, call, post) = (
             body.find("check_pre(a>0").expect("first requires"),
             body.find("check_pre(b>0").expect("second requires"),
@@ -370,13 +323,13 @@ mod tests {
         assert!(body.contains(r#""f","a>0""#) || body.contains(r#""f","a > 0""#), "{body}");
         assert!(body.ends_with("__kfuzz_ret}"), "{body}"); // returns the value
         // the original body now lives in the impl function, unchanged
-        assert_eq!(squash(&find(&fs, "__kfuzz_impl_f", Some("cfg(not(kani))")).block), "{a+b}");
+        assert_eq!(squash(&find(&fs, "__kfuzz_impl_f").block), "{a+b}");
     }
 
     #[test]
     fn precondition_helper_is_a_bool_predicate_over_all_requires() {
         let fs = items(contract_of(CLAUSES, F).unwrap());
-        let pre = find(&fs, "__kfuzz_pre_f", None);
+        let pre = find(&fs, "__kfuzz_pre_f");
         assert_eq!(squash(&pre.sig.output), "->bool");
         assert_eq!(squash(&pre.block), "{true&&(a>0)&&(b>0)}");
         // same parameters as the target, so a caller can clone-and-forward its inputs
@@ -385,56 +338,52 @@ mod tests {
 
         // no requires: the predicate is simply `true`
         let fs = items(contract_of("ensures(|r: &u32| *r < 9)", F).unwrap());
-        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f", None).block), "{true}");
+        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f").block), "{true}");
     }
 
     #[test]
     fn no_ensures_means_no_postcondition_check() {
         let fs = items(contract_of("requires(a > 0)", F).unwrap());
-        let body = squash(&find(&fs, "f", Some("cfg(not(kani))")).block);
+        let body = squash(&find(&fs, "f").block);
         assert!(body.contains("check_pre") && !body.contains("check_post"), "{body}");
     }
 
     #[test]
     fn attributes_and_visibility_are_preserved() {
         let fs = items(contract_of("requires(a > 0)", "/// docs\n#[inline]\npub(crate) fn f(a: u32) -> u32 { a }").unwrap());
-        for f in [find(&fs, "f", Some("cfg(kani)")), find(&fs, "f", Some("cfg(not(kani))"))] {
-            assert!(has_attr(f, "inline") && has_attr(f, "doc"), "{}", squash(&f.attrs[0]));
-            assert_eq!(squash(&f.vis), "pub(crate)");
-        }
-        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f", None).vis), "pub(crate)");
+        let f = find(&fs, "f");
+        assert!(has_attr(f, "inline") && has_attr(f, "doc"), "{}", squash(&f.attrs[0]));
+        assert_eq!(squash(&f.vis), "pub(crate)");
+        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f").vis), "pub(crate)");
     }
 
     #[test]
-    fn const_fn_keeps_const_for_kani_only() {
+    fn const_fn_loses_const() {
         let fs = items(contract_of("requires(a > 0)", "const fn f(a: u32) -> u32 { a }").unwrap());
-        assert!(find(&fs, "f", Some("cfg(kani)")).sig.constness.is_some());
         // the runtime checks panic with formatted messages, which const fns can't
-        assert!(find(&fs, "f", Some("cfg(not(kani))")).sig.constness.is_none());
-        assert!(find(&fs, "__kfuzz_impl_f", Some("cfg(not(kani))")).sig.constness.is_none());
-        assert!(find(&fs, "__kfuzz_pre_f", None).sig.constness.is_none());
+        for name in ["f", "__kfuzz_impl_f", "__kfuzz_pre_f"] {
+            assert!(find(&fs, name).sig.constness.is_none(), "{name}");
+        }
     }
 
     #[test]
     fn unsafe_fn_is_called_in_an_unsafe_block_and_the_predicate_is_safe() {
         let fs = items(contract_of("requires(!p.is_null())", "unsafe fn f(p: *const u8) -> u8 { *p }").unwrap());
-        assert!(find(&fs, "f", Some("cfg(not(kani))")).sig.unsafety.is_some());
-        assert!(squash(&find(&fs, "f", Some("cfg(not(kani))")).block).contains("unsafe{__kfuzz_impl_f(p)}"));
-        assert!(find(&fs, "__kfuzz_pre_f", None).sig.unsafety.is_none());
+        assert!(find(&fs, "f").sig.unsafety.is_some());
+        assert!(squash(&find(&fs, "f").block).contains("unsafe{__kfuzz_impl_f(p)}"));
+        assert!(find(&fs, "__kfuzz_pre_f").sig.unsafety.is_none());
     }
 
     #[test]
     fn mut_parameters_stay_on_the_body_and_are_dropped_from_the_forwarding_wrapper() {
         let fs = items(contract_of("requires(n > 0)", "fn f(mut n: u32) -> u32 { n += 1; n }").unwrap());
-        let wrapper = find(&fs, "f", Some("cfg(not(kani))"));
+        let wrapper = find(&fs, "f");
         assert!(squash(&wrapper.block).contains("__kfuzz_impl_f(n)"), "{}", squash(&wrapper.block));
         // A `mut` the wrapper never uses would raise `unused_mut` in the user's crate.
         assert_eq!(squash(&wrapper.sig.inputs), "n:u32");
-        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f", None).sig.inputs), "n:u32");
+        assert_eq!(squash(&find(&fs, "__kfuzz_pre_f").sig.inputs), "n:u32");
         // The function that holds the original body still needs it to compile.
-        assert_eq!(squash(&find(&fs, "__kfuzz_impl_f", Some("cfg(not(kani))")).sig.inputs), "mutn:u32");
-        // and Kani's version is the user's function as written
-        assert_eq!(squash(&find(&fs, "f", Some("cfg(kani)")).sig.inputs), "mutn:u32");
+        assert_eq!(squash(&find(&fs, "__kfuzz_impl_f").sig.inputs), "mutn:u32");
     }
 
     #[test]
@@ -451,10 +400,10 @@ mod tests {
     fn parses_harness_args() {
         let a: HarnessArgs = syn::parse2(ts("crate::m::f")).unwrap();
         assert_eq!(squash(&a.target), "crate::m::f");
-        assert!(a.unwind.is_none());
 
+        // `unwind = N` was a Kani option: still accepted, and ignored
         let a: HarnessArgs = syn::parse2(ts("f, unwind = 257")).unwrap();
-        assert_eq!(a.unwind.unwrap().base10_parse::<u32>().unwrap(), 257);
+        assert_eq!(squash(&a.target), "f");
 
         // trailing comma is accepted
         assert!(syn::parse2::<HarnessArgs>(ts("f, unwind = 3,")).is_ok());
@@ -463,7 +412,7 @@ mod tests {
     #[test]
     fn rejects_bad_harness_args() {
         let msg = |s: &str| syn::parse2::<HarnessArgs>(ts(s)).err().expect("should not parse").to_string();
-        assert!(msg("f, bound = 3").contains("unknown option; expected `unwind = N`"));
+        assert!(msg("f, bound = 3").contains("unknown option"));
         assert!(msg("f, unwind").contains("expected `=`"));
         assert!(msg("f, unwind = x").contains("expected integer literal"));
         assert!(syn::parse2::<HarnessArgs>(ts("")).is_err()); // a target is required
@@ -474,68 +423,45 @@ mod tests {
     const H: &str = "fn check_f(a: u32, b: u8, c: bool) {}";
 
     #[test]
-    fn harness_emits_a_kani_proof_and_a_fuzz_entry_point() {
+    fn harness_emits_one_public_fuzz_entry_point_with_no_build_flags() {
         let fs = items(harness_of("crate::f, unwind = 5", H).unwrap());
-        let shape: Vec<(String, Option<String>)> = fs.iter().map(|f| (f.sig.ident.to_string(), cfg(f))).collect();
-        assert_eq!(
-            shape,
-            vec![
-                ("check_f".to_string(), Some("cfg(kani)".to_string())),
-                ("check_f".to_string(), Some("cfg(not(kani))".to_string())),
-            ]
-        );
-
-        let kani = find(&fs, "check_f", Some("cfg(kani)"));
-        assert!(kani.attrs.iter().any(|a| squash(&a.meta) == "kani::proof_for_contract(crate::f)"));
-        assert!(kani.attrs.iter().any(|a| squash(&a.meta) == "kani::unwind(5)"));
-        assert!(kani.sig.inputs.is_empty(), "a Kani harness takes no arguments");
-
-        let fuzz = find(&fs, "check_f", Some("cfg(not(kani))"));
+        assert_eq!(fs.len(), 1);
+        let fuzz = &fs[0];
+        assert_eq!(fuzz.sig.ident, "check_f");
+        assert!(!has_attr(fuzz, "cfg"));
         assert_eq!(squash(&fuzz.sig.inputs), "__kfuzz_input:&mut::kfuzz::Input<'_>");
         assert!(matches!(fuzz.vis, syn::Visibility::Public(_)), "the generated fuzz target must be able to call it");
     }
 
     #[test]
-    fn no_unwind_means_no_unwind_attribute() {
+    fn inputs_are_drawn_in_parameter_order() {
+        // The input bytes are consumed in parameter order, which fixes the layout
+        // the solver and any saved corpus rely on.
         let fs = items(harness_of("crate::f", H).unwrap());
-        assert!(!find(&fs, "check_f", Some("cfg(kani)")).attrs.iter().any(|a| squash(a.path()).contains("unwind")));
-    }
-
-    #[test]
-    fn inputs_are_drawn_in_parameter_order_in_both_builds() {
-        // The fuzz side decodes bytes in this order, and Kani's playback lists
-        // values in call order, so the two must agree for seeds to transfer.
-        let fs = items(harness_of("crate::f", H).unwrap());
-        for (cfg_is, draw) in [("cfg(kani)", "=kani::any();"), ("cfg(not(kani))", "=__kfuzz_input.any();")] {
-            let body = squash(&find(&fs, "check_f", Some(cfg_is)).block);
-            let pos: Vec<usize> = ["leta:u32", "letb:u8", "letc:bool"]
-                .iter()
-                .map(|p| body.find(&format!("{p}{draw}")).unwrap_or_else(|| panic!("`{p}{draw}` missing in {body}")))
-                .collect();
-            assert!(pos[0] < pos[1] && pos[1] < pos[2], "{cfg_is}: {body}");
-        }
+        let body = squash(&fs[0].block);
+        let pos: Vec<usize> = ["leta:u32", "letb:u8", "letc:bool"]
+            .iter()
+            .map(|p| body.find(&format!("{p}=__kfuzz_input.any();")).unwrap_or_else(|| panic!("`{p}` missing in {body}")))
+            .collect();
+        assert!(pos[0] < pos[1] && pos[1] < pos[2], "{body}");
     }
 
     #[test]
     fn fuzz_entry_filters_on_the_precondition_with_cloned_inputs_then_calls_the_target() {
         let fs = items(harness_of("crate::m::f", H).unwrap());
-        let body = squash(&find(&fs, "check_f", Some("cfg(not(kani))")).block);
+        let body = squash(&fs[0].block);
         assert!(body.contains("if!crate::m::__kfuzz_pre_f("), "{body}");
         for arg in ["a", "b", "c"] {
             assert!(body.contains(&format!("::core::clone::Clone::clone(&{arg})")), "{arg} not cloned: {body}");
         }
         let (filter, ret, call) = (body.find("__kfuzz_pre_f").unwrap(), body.find("return;").unwrap(), body.find("=crate::m::f(a,b,c)").unwrap());
         assert!(filter < ret && ret < call, "{body}");
-        // Kani side calls the target directly, with no filtering: the contract's own
-        // `requires` is what Kani assumes.
-        let kani_body = squash(&find(&fs, "check_f", Some("cfg(kani)")).block);
-        assert!(kani_body.contains("=crate::m::f(a,b,c)") && !kani_body.contains("__kfuzz_pre_"), "{kani_body}");
     }
 
     #[test]
     fn precondition_path_replaces_only_the_last_segment() {
         for (target, pre) in [("f", "__kfuzz_pre_f("), ("a::b::f", "a::b::__kfuzz_pre_f("), ("crate::f", "crate::__kfuzz_pre_f(")] {
-            let body = squash(&find(&items(harness_of(target, H).unwrap()), "check_f", Some("cfg(not(kani))")).block);
+            let body = squash(&items(harness_of(target, H).unwrap())[0].block);
             assert!(body.contains(pre), "{target}: {body}");
         }
     }
@@ -543,7 +469,7 @@ mod tests {
     #[test]
     fn harness_with_no_parameters_is_fine() {
         let fs = items(harness_of("crate::f", "fn check_f() {}").unwrap());
-        assert!(squash(&find(&fs, "check_f", Some("cfg(not(kani))")).block).contains("__kfuzz_pre_f()"));
+        assert!(squash(&fs[0].block).contains("__kfuzz_pre_f()"));
     }
 
     #[test]

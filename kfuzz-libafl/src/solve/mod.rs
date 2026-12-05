@@ -16,7 +16,7 @@
 //!    at once) or *rugged* (try briefly);
 //! 3. **solve**: linear solve, then descent, each verified by running the program;
 //! 4. otherwise report why it was handed off, so the caller can send it on
-//!    (`cargo kfuzz assist`, i.e. Kani, is the next tool).
+//!    (concolic execution is the next tool).
 //!
 //! Goal of every solve: make the operands equal while the program still reaches the
 //! comparison along the same path. sancov doesn't say which predicate the program
@@ -147,7 +147,7 @@ pub enum How {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// The operands avalanche: no gradient to follow. Concolic / Kani territory.
+    /// The operands avalanche: no gradient to follow. Concolic territory.
     HashLike,
     /// No input byte we can change moves the operands.
     NoInfluence,
