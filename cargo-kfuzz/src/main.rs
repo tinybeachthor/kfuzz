@@ -229,19 +229,24 @@ fn init(o: &Opts) -> Result<(), String> {
         fs::write(targets_dir.join(format!("{}.rs", h.name)), target).map_err(|e| e.to_string())?;
         fs::create_dir_all(corpus_dir(o, &h.name)).map_err(|e| e.to_string())?;
         names.push(h.name.clone());
-        println!("  target {path}");
+        println!("  target {path}{}", if h.is_async { "  (async)" } else { "" });
     }
     for t in &targets {
         fs::write(targets_dir.join(format!("{}.rs", t.name)), gen::auto_target(&krate, t)).map_err(|e| e.to_string())?;
         fs::create_dir_all(corpus_dir(o, &t.name)).map_err(|e| e.to_string())?;
         names.push(t.name.clone());
-        let note = match (t.expect_panic, t.pre.is_some()) {
-            (true, true) => "  (panics expected, precondition filtered)",
-            (true, false) => "  (panics expected)",
-            (false, true) => "  (precondition filtered)",
-            (false, false) => "",
-        };
-        println!("  auto   {krate}::{}{note}", t.path);
+        let mut notes = Vec::new();
+        if t.is_async {
+            notes.push(if t.expect_hang { "async, may hang" } else { "async" });
+        }
+        if t.expect_panic {
+            notes.push("panics expected");
+        }
+        if t.pre.is_some() {
+            notes.push("precondition filtered");
+        }
+        let notes = if notes.is_empty() { String::new() } else { format!("  ({})", notes.join(", ")) };
+        println!("  auto   {krate}::{}{notes}", t.path);
     }
     if o.auto {
         auto::write_list(&o.root, &targets)?;
@@ -251,7 +256,8 @@ fn init(o: &Opts) -> Result<(), String> {
     for s in &found.skipped {
         println!("  skip   {}: {}", s.path, s.reason);
     }
-    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &names);
+    let tokio = hand.iter().any(|h| h.is_async) || targets.iter().any(|t| t.is_async);
+    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &names, tokio);
     fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
     println!(
         "wrote {} fuzz target(s) to {}: {} hand-written, {} auto ({} public function(s) skipped)",
@@ -461,6 +467,13 @@ fn fuzz_command(o: &Opts, job: &FuzzJob) -> Result<(Command, u64), String> {
             let (prog, base) = o.fuzz_cmd.split_first().ok_or("--fuzz-cmd is empty")?;
             let mut cmd = Command::new(prog);
             cmd.args(base).args(["run", &job.name, "--", &format!("-max_total_time={}", o.fuzz_time)]).current_dir(&o.root);
+            if has_async_targets(o) {
+                // `cargo fuzz` builds with the RUSTFLAGS it is given, plus its own: this is how
+                // Tokio and kfuzz see the cfg that seeds the scheduler (the libafl profile
+                // sets it per package instead)
+                let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
+                cmd.env("RUSTFLAGS", format!("{existing} {}", gen::TOKIO_CFG).trim());
+            }
             Ok((cmd, BUILD_SLACK))
         }
         Engine::Libafl => {
@@ -475,6 +488,11 @@ fn fuzz_command(o: &Opts, job: &FuzzJob) -> Result<(Command, u64), String> {
             Ok((cmd, 60))
         }
     }
+}
+
+/// Did `init` generate a fuzz crate with async targets?
+fn has_async_targets(o: &Opts) -> bool {
+    fs::read_to_string(o.root.join("fuzz").join("Cargo.toml")).is_ok_and(|t| t.contains(gen::TOKIO_MARK))
 }
 
 fn absolute(p: &Path) -> Result<PathBuf, String> {

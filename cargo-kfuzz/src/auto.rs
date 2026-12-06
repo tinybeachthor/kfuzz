@@ -2,10 +2,11 @@
 //!
 //! The function list comes from rustdoc's JSON output (nightly), which knows what
 //! is public, which names are re-exports, and the real signatures. A function is
-//! a candidate when it is a safe, non-generic, non-async free function or an
-//! associated function without `self` (on a non-generic type), and every
-//! parameter is a type `kfuzz::Arbitrary` can build. Everything else is reported
-//! with the reason it was left out.
+//! a candidate when it is a safe, non-generic free function or an associated
+//! function without `self` (on a non-generic type), and every parameter is a type
+//! `kfuzz::Arbitrary` can build. An `async fn`, or a function returning `impl
+//! Future`, is awaited on kfuzz's Tokio runtime. Everything else is reported with
+//! the reason it was left out.
 //!
 //! The generated target never names a parameter's type: it writes `let a0 =
 //! input.any();` and lets the call to the function fix the type. That keeps the
@@ -16,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rustdoc_types::{Crate, Function, GenericArg, GenericArgs, GenericParamDefKind, Id, Item, ItemEnum, Type, Visibility};
+use rustdoc_types::{Crate, Function, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Id, Item, ItemEnum, Type, Visibility};
 
 /// The rustdoc JSON format `rustdoc-types` (pinned in Cargo.toml) understands.
 /// A nightly that writes another version needs a matching `rustdoc-types`.
@@ -46,8 +47,14 @@ pub struct Target {
     /// has one and it can be named from outside the crate. Inputs that violate it are
     /// discarded, as a hand-written harness does.
     pub pre: Option<String>,
+    /// An `async fn`, or a function returning `impl Future`: the target awaits it on
+    /// kfuzz's Tokio runtime.
+    pub is_async: bool,
     /// Panics are expected: documented under `# Panics`, or listed in `kfuzz.toml`.
     pub expect_panic: bool,
+    /// Never completing is expected (an async function that waits for something that
+    /// never comes): listed in `kfuzz.toml`.
+    pub expect_hang: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,11 +74,13 @@ pub struct Found {
 /// ```toml
 /// skip = ["internal::dangerous"]       # never fuzz these
 /// expect_panic = ["parse::strict"]     # a panic is not a failure
+/// expect_hang = ["serve"]              # an async fn that is not meant to complete
 /// ```
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
     pub skip: Vec<String>,
     pub expect_panic: Vec<String>,
+    pub expect_hang: Vec<String>,
 }
 
 impl Config {
@@ -88,7 +97,8 @@ impl Config {
             match key.as_str() {
                 "skip" => cfg.skip = list()?,
                 "expect_panic" => cfg.expect_panic = list()?,
-                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip` or `expect_panic`)")),
+                "expect_hang" => cfg.expect_hang = list()?,
+                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip`, `expect_panic` or `expect_hang`)")),
             }
         }
         Ok(cfg)
@@ -308,14 +318,15 @@ pub fn discover(krate: &Crate, cfg: &Config, hand_written: &[String]) -> Found {
         }
         match d.classify(f) {
             Err(reason) => found.skipped.push(Skip { path, reason }),
-            Ok(args) => {
+            Ok((args, is_async)) => {
                 let mut name = format!("auto_{}", segs.join("__"));
                 while !used_names.insert(name.clone()) {
                     name.push('_');
                 }
                 let expect_panic = listed(&cfg.expect_panic, &d.name, &path) || documents_panics(item.docs.as_deref());
                 let pre = parent.get(&id).zip(item.name.clone()).and_then(|(p, n)| pre_helpers.get(&(*p, n))).cloned();
-                found.targets.push(Target { path, name, args, pre, expect_panic });
+                let expect_hang = listed(&cfg.expect_hang, &d.name, &path);
+                found.targets.push(Target { path, name, args, pre, is_async, expect_panic, expect_hang });
             }
         }
     }
@@ -402,13 +413,19 @@ impl Discovery<'_> {
         self.k.paths.get(id).map(|s| s.path.join("::"))
     }
 
-    /// The arguments to build for `f`, or why it cannot be fuzzed.
-    fn classify(&self, f: &Function) -> Result<Vec<Arg>, String> {
+    /// Does `f` return an `impl Future`? Such a function is awaited like an `async fn`.
+    fn returns_future(&self, f: &Function) -> bool {
+        let Some(Type::ImplTrait(bounds)) = &f.sig.output else { return false };
+        bounds.iter().any(|b| match b {
+            GenericBound::TraitBound { trait_, .. } => self.canonical(&trait_.id).is_some_and(|c| c.starts_with("core::future::") && c.ends_with("::Future")),
+            _ => false,
+        })
+    }
+
+    /// The arguments to build for `f` and whether it is async, or why it cannot be fuzzed.
+    fn classify(&self, f: &Function) -> Result<(Vec<Arg>, bool), String> {
         if f.header.is_unsafe {
             return Err("unsafe".into());
-        }
-        if f.header.is_async {
-            return Err("async (not supported yet)".into());
         }
         if !matches!(f.header.abi, rustdoc_types::Abi::Rust) {
             return Err("not a Rust-ABI function".into());
@@ -422,7 +439,8 @@ impl Discovery<'_> {
         if f.sig.is_c_variadic {
             return Err("variadic".into());
         }
-        f.sig.inputs.iter().map(|(name, ty)| self.arg(ty).map_err(|why| format!("parameter `{name}`: {why}"))).collect()
+        let args = f.sig.inputs.iter().map(|(name, ty)| self.arg(ty).map_err(|why| format!("parameter `{name}`: {why}"))).collect::<Result<Vec<_>, _>>()?;
+        Ok((args, f.header.is_async || self.returns_future(f)))
     }
 
     fn arg(&self, ty: &Type) -> Result<Arg, String> {
@@ -562,8 +580,8 @@ mod tests {
 
     #[test]
     fn the_config_takes_two_lists_and_rejects_everything_else() {
-        let c = Config::parse("skip = [\"a::b\"]\nexpect_panic = [\"c\", \"D::e\"]\n").unwrap();
-        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()] });
+        let c = Config::parse("skip = [\"a::b\"]\nexpect_panic = [\"c\", \"D::e\"]\nexpect_hang = [\"serve\"]\n").unwrap();
+        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()], expect_hang: vec!["serve".into()] });
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::parse("skp = []").unwrap_err().contains("unknown key `skp`"));
         assert!(Config::parse("skip = \"a\"").unwrap_err().contains("must be a list of strings"));
@@ -599,7 +617,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kfuzz-auto-list-{}", std::process::id()));
         fs::create_dir_all(dir.join("fuzz")).unwrap();
         assert!(read_list(&dir).is_empty(), "no file, no targets");
-        let t = |name: &str, path: &str, expect_panic| Target { path: path.into(), name: name.into(), args: vec![], pre: None, expect_panic };
+        let t = |name: &str, path: &str, expect_panic| Target { path: path.into(), name: name.into(), args: vec![], pre: None, is_async: false, expect_panic, expect_hang: false };
         write_list(&dir, &[t("auto_f", "f", false), t("auto_S__new", "S::new", true)]).unwrap();
         assert_eq!(
             read_list(&dir),

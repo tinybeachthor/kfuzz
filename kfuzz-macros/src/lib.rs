@@ -4,7 +4,9 @@
 //!   with the original name and signature checks the preconditions, calls the
 //!   original body (renamed `__kfuzz_impl_<fn>`) and checks the postconditions.
 //! - `harness` generates a `fn(&mut kfuzz::Input)` fuzz entry point that decodes
-//!   the parameters from the input bytes, in order, and calls the target.
+//!   the parameters from the input bytes, in order, and calls the target. Written as
+//!   `async fn`, it awaits the target on kfuzz's deterministic Tokio runtime
+//!   (`kfuzz::rt::block_on`; needs kfuzz's `tokio` feature).
 //!
 //! `contract` also emits a `__kfuzz_pre_<fn>` helper so a harness can discard
 //! inputs outside the target's precondition (the fuzzing equivalent of an
@@ -73,9 +75,7 @@ fn plain_params(func: &ItemFn) -> syn::Result<Vec<(Ident, Type)>> {
 
 fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> {
     let sig = &func.sig;
-    if let Some(a) = &sig.asyncness {
-        return Err(syn::Error::new(a.span(), "kfuzz: async fns are not supported yet"));
-    }
+    let is_async = sig.asyncness.is_some();
     let params = plain_params(&func)?;
     let args: Vec<&Ident> = params.iter().map(|(i, _)| i).collect();
 
@@ -111,9 +111,12 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
         }
     }
 
+    // The precondition is a plain predicate, also for an `async fn`: a harness calls it
+    // before it has a runtime.
     let mut pre_sig = wrap_sig.clone();
     pre_sig.ident = format_ident!("__kfuzz_pre_{}", name);
     pre_sig.unsafety = None;
+    pre_sig.asyncness = None;
     pre_sig.output = syn::parse_quote!(-> bool);
 
     let call = if sig.unsafety.is_some() {
@@ -121,6 +124,7 @@ fn expand_contract(clauses: Clauses, func: ItemFn) -> syn::Result<TokenStream2> 
     } else {
         quote!(#impl_name(#(#args),*))
     };
+    let call = if is_async { quote!(#call.await) } else { call };
 
     Ok(quote! {
         // Same name and signature as the original, with the clauses as runtime checks.
@@ -199,6 +203,19 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
 
     let name = &func.sig.ident;
     let target = &args.target;
+    // `async fn check_f(..) {}` says that the target is an `async fn`: the harness itself is
+    // a plain function, which runs the target to completion on a runtime. The 8 bytes after
+    // the arguments seed that runtime's scheduler.
+    let run = if func.sig.asyncness.is_some() {
+        quote! {
+            let __kfuzz_seed = __kfuzz_input.bytes::<8>();
+            ::kfuzz::rt::block_on(__kfuzz_seed, async move {
+                let _ = #target(#(#idents),*).await;
+            });
+        }
+    } else {
+        quote!(let _ = #target(#(#idents),*);)
+    };
 
     // path::to::f  ->  path::to::__kfuzz_pre_f
     let mut pre_path = target.clone();
@@ -216,7 +233,7 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
             if !#pre_path(#(::core::clone::Clone::clone(&#idents)),*) {
                 return; // outside the precondition: not a valid input
             }
-            let _ = #target(#(#idents),*);
+            #run
         }
     })
 }
@@ -464,10 +481,52 @@ mod tests {
 
     #[test]
     fn contract_rejects_what_it_cannot_support() {
-        assert!(err(contract_of("", "async fn f(a: u32) {}")).contains("async fns are not supported"));
         assert!(err(contract_of("", "fn f(&self) {}")).contains("methods are not supported yet"));
         assert!(err(contract_of("", "fn f((a, b): (u32, u32)) {}")).contains("parameters must be plain identifiers"));
         assert!(err(contract_of("", "fn f(_: u32) {}")).contains("parameters must be plain identifiers"));
+    }
+
+    // ---- async ----------------------------------------------------------------
+
+    #[test]
+    fn an_async_contract_awaits_the_body_and_keeps_the_precondition_a_plain_predicate() {
+        let fs = items(contract_of("requires(n > 0), ensures(|r: &u32| *r > 0)", "pub async fn f(n: u32) -> u32 { n }").unwrap());
+        let (wrapper, body, pre) = (find(&fs, "f"), find(&fs, "__kfuzz_impl_f"), find(&fs, "__kfuzz_pre_f"));
+        assert!(wrapper.sig.asyncness.is_some() && body.sig.asyncness.is_some());
+        assert!(pre.sig.asyncness.is_none(), "a harness calls the predicate before it has a runtime");
+        let text = squash(&wrapper.block);
+        assert!(text.contains("let__kfuzz_ret=__kfuzz_impl_f(n).await;"), "{text}");
+        // the checks run before and after the await
+        let (check_pre, awaited, check_post) = (text.find("check_pre").unwrap(), text.find(".await").unwrap(), text.find("check_post").unwrap());
+        assert!(check_pre < awaited && awaited < check_post, "{text}");
+        assert_eq!(squash(&pre.sig.output), "->bool");
+    }
+
+    #[test]
+    fn an_async_unsafe_contract_awaits_outside_the_unsafe_block() {
+        let fs = items(contract_of("", "async unsafe fn f(p: *const u8) -> u8 { *p }").unwrap());
+        assert!(squash(&find(&fs, "f").block).contains("unsafe{__kfuzz_impl_f(p)}.await"), "{}", squash(&find(&fs, "f").block));
+    }
+
+    #[test]
+    fn an_async_harness_runs_its_target_on_the_kfuzz_runtime_after_the_precondition_filter() {
+        let fs = items(harness_of("crate::m::f", "async fn check_f(a: u32, b: u8) {}").unwrap());
+        assert_eq!(fs.len(), 1);
+        assert!(fs[0].sig.asyncness.is_none(), "the entry point is a plain `fn(&mut Input)`");
+        let body = squash(&fs[0].block);
+        for want in ["leta:u32=__kfuzz_input.any();", "letb:u8=__kfuzz_input.any();", "if!crate::m::__kfuzz_pre_f(", "::kfuzz::rt::block_on(__kfuzz_seed,asyncmove{", "crate::m::f(a,b).await"] {
+            assert!(body.contains(want), "missing `{want}` in {body}");
+        }
+        let (filter, seed, run) = (body.find("__kfuzz_pre_f").unwrap(), body.find("__kfuzz_input.bytes::<8>()").unwrap(), body.find("block_on").unwrap());
+        assert!(filter < seed && seed < run, "{body}");
+        // the seed comes after the arguments, so the arguments keep the offsets they have in a sync harness
+        assert!(body.find("letb:u8").unwrap() < seed, "{body}");
+    }
+
+    #[test]
+    fn a_sync_harness_has_no_runtime_and_no_seed() {
+        let body = squash(&items(harness_of("crate::f", "fn check_f(a: u32) {}").unwrap())[0].block);
+        assert!(!body.contains("block_on") && !body.contains("bytes::<8>") && !body.contains(".await"), "{body}");
     }
 
     // ---- #[derive(Arbitrary)] ------------------------------------------------

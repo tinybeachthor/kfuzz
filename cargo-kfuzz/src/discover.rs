@@ -13,6 +13,8 @@ pub struct Harness {
     /// The function it exercises, as written in the attribute: `crate::m::f`.
     /// Empty when the attribute does not name it on the line the scan reads.
     pub target: String,
+    /// Written `async fn`: the target is async and runs on kfuzz's Tokio runtime.
+    pub is_async: bool,
     /// Module path relative to the crate root, e.g. `proofs` (empty for the root).
     pub module: String,
     pub file: PathBuf,
@@ -57,8 +59,8 @@ pub fn find(root: &Path) -> Result<Vec<Harness>, String> {
         let text = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
         let rel = file.strip_prefix(&src).unwrap_or(&file);
         let module = module_path(rel);
-        for (name, target) in scan(&text) {
-            out.push(Harness { name, target, module: module.clone(), file: file.clone() });
+        for Scanned { name, target, is_async } in scan(&text) {
+            out.push(Harness { name, target, is_async, module: module.clone(), file: file.clone() });
         }
     }
     check_unique(&out)?;
@@ -90,8 +92,15 @@ fn module_path(rel: &Path) -> String {
     parts.join("::")
 }
 
-/// `(harness name, target path)` of every `#[kfuzz::harness(target)] fn name` in `text`.
-fn scan(text: &str) -> Vec<(String, String)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Scanned {
+    name: String,
+    target: String,
+    is_async: bool,
+}
+
+/// Every `#[kfuzz::harness(target)] [async] fn name` in `text`.
+fn scan(text: &str) -> Vec<Scanned> {
     let mut found = Vec::new();
     let mut pending: Option<String> = None;
     for line in text.lines() {
@@ -106,7 +115,7 @@ fn scan(text: &str) -> Vec<(String, String)> {
                 let name: String =
                     t[i + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 if !name.is_empty() {
-                    found.push((name, target.clone()));
+                    found.push(Scanned { name, target: target.clone(), is_async: t[..i].split_whitespace().any(|w| w == "async") });
                 }
                 pending = None;
             }
@@ -122,19 +131,27 @@ mod tests {
     #[test]
     fn scans_harnesses() {
         let src = "#[kfuzz::harness(crate::f)]\nfn check_f(a: u32) {}\n\n#[kfuzz::harness(crate::g, unwind = 9)]\n#[allow(dead_code)]\npub fn check_g() {}\n";
-        let pair = |n: &str, t: &str| (n.to_string(), t.to_string());
-        assert_eq!(scan(src), vec![pair("check_f", "crate::f"), pair("check_g", "crate::g")]);
+        let found = |n: &str, t: &str, is_async| Scanned { name: n.to_string(), target: t.to_string(), is_async };
+        assert_eq!(scan(src), vec![found("check_f", "crate::f", false), found("check_g", "crate::g", false)]);
+    }
+
+    #[test]
+    fn an_async_harness_is_recognised() {
+        let src = "#[kfuzz::harness(crate::f)]\nasync fn check_f(a: u8) {}\n#[kfuzz::harness(crate::g)]\n#[allow(dead_code)]\npub async fn check_g() {}\n#[kfuzz::harness(crate::h)]\nfn check_h() {}\n";
+        let flags: Vec<(String, bool)> = scan(src).into_iter().map(|s| (s.name, s.is_async)).collect();
+        assert_eq!(flags, [("check_f".to_string(), true), ("check_g".to_string(), true), ("check_h".to_string(), false)]);
     }
 
     #[test]
     fn the_target_is_the_first_argument_of_the_attribute() {
-        assert_eq!(scan("#[kfuzz::harness( a::b::c , unwind = 3)]\nfn h() {}\n"), vec![("h".to_string(), "a::b::c".to_string())]);
+        let target = |src: &str| scan(src).remove(0).target;
+        assert_eq!(target("#[kfuzz::harness( a::b::c , unwind = 3)]\nfn h() {}\n"), "a::b::c");
         // an attribute split over lines does not name its target on the line the scan reads
-        assert_eq!(scan("#[kfuzz::harness(\n    a::b)]\nfn h() {}\n"), vec![("h".to_string(), String::new())]);
+        assert_eq!(target("#[kfuzz::harness(\n    a::b)]\nfn h() {}\n"), "");
     }
 
     fn h(name: &str, module: &str) -> Harness {
-        Harness { name: name.into(), target: String::new(), module: module.into(), file: PathBuf::new() }
+        Harness { name: name.into(), target: String::new(), is_async: false, module: module.into(), file: PathBuf::new() }
     }
 
     #[test]

@@ -76,8 +76,19 @@ pub fn contracted(n: u32) -> u32 {
 
 pub fn generic<T>(_t: T) {}
 pub unsafe fn raw(_p: *const u8) {}
-pub async fn later() {}
 pub fn takes_opaque(_o: Opaque) {}
+
+pub async fn later() {}
+pub fn boxed(x: u8) -> impl std::future::Future<Output = u8> {
+    async move { x }
+}
+pub async fn serve(_x: u8) {
+    std::future::pending::<()>().await
+}
+#[kfuzz::contract(requires(true))]
+pub async fn slow(n: u8) -> u8 {
+    n
+}
 
 pub struct Counter(u32);
 impl Counter {
@@ -105,8 +116,12 @@ fn fixture(test: &str) -> PathBuf {
     )
     .unwrap();
     fs::write(root.join("src/lib.rs"), LIB).unwrap();
-    fs::write(root.join("src/proofs.rs"), "#[kfuzz::harness(crate::add)]\nfn check_add(a: u8, b: u8) {}\n").unwrap();
-    fs::write(root.join("kfuzz.toml"), "skip = [\"skipped_by_config\"]\nexpect_panic = [\"crate::listed_panics\"]\n").unwrap();
+    fs::write(
+        root.join("src/proofs.rs"),
+        "#[kfuzz::harness(crate::add)]\nfn check_add(a: u8, b: u8) {}\n\n#[kfuzz::harness(crate::slow)]\nasync fn check_slow(n: u8) {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("kfuzz.toml"), "skip = [\"skipped_by_config\"]\nexpect_panic = [\"crate::listed_panics\"]\nexpect_hang = [\"serve\"]\n").unwrap();
     root
 }
 
@@ -130,16 +145,32 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     let said = text(&out);
     assert_eq!(out.status.code(), Some(0), "{said}");
 
-    let want: BTreeSet<String> =
-        ["auto_Counter__new", "auto_contracted", "auto_head", "auto_hidden", "auto_listed_panics", "auto_nested__deep", "auto_parse"].map(String::from).into();
+    let want: BTreeSet<String> = [
+        "auto_Counter__new",
+        "auto_boxed",
+        "auto_contracted",
+        "auto_head",
+        "auto_hidden",
+        "auto_later",
+        "auto_listed_panics",
+        "auto_nested__deep",
+        "auto_parse",
+        "auto_serve",
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(names(&root), want, "{said}");
     for n in &want {
         assert!(root.join("fuzz/fuzz_targets").join(format!("{n}.rs")).is_file(), "{n}");
         assert!(root.join("fuzz/corpus").join(n).is_dir(), "{n}");
     }
-    // the hand-written harness is a target too, and is not auto-harnessed itself
-    assert!(root.join("fuzz/fuzz_targets/check_add.rs").is_file());
+    // the hand-written harnesses are targets too, and are not auto-harnessed themselves
+    for hand in ["check_add", "check_slow"] {
+        assert!(root.join("fuzz/fuzz_targets").join(format!("{hand}.rs")).is_file(), "{hand}");
+    }
     assert!(!root.join("fuzz/fuzz_targets/auto_proofs__check_add.rs").exists() && !root.join("fuzz/fuzz_targets/auto_add.rs").exists(), "{said}");
+    assert!(!root.join("fuzz/fuzz_targets/auto_slow.rs").exists(), "slow has a hand-written async harness: {said}");
+    assert!(said.contains("check_slow  (async)"), "{said}");
 
     // skip reasons
     for want in [
@@ -147,7 +178,7 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
         "skip   skipped_by_config: skipped by kfuzz.toml",
         "skip   generic: generic",
         "skip   raw: unsafe",
-        "skip   later: async",
+        "skip   slow: has a hand-written #[kfuzz::harness]",
         "skip   Counter::bump: takes `self`",
         "skip   takes_opaque: parameter `_o`: `Opaque` does not implement `kfuzz::Arbitrary`",
     ] {
@@ -155,7 +186,11 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     }
     assert!(!said.contains("skip   hidden") && !said.contains("__kfuzz"), "{said}");
     assert!(!said.contains("check_add:"), "the generated harness function is not reported as skipped:\n{said}");
-    assert!(said.contains("1 hand-written, 7 auto (7 public function(s) skipped)"), "{said}");
+    assert!(said.contains("2 hand-written, 10 auto (7 public function(s) skipped)"), "{said}");
+    for async_note in ["auto   auto_it::later  (async)", "auto   auto_it::boxed  (async)", "auto   auto_it::serve  (async, may hang)"] {
+        assert!(said.contains(async_note), "missing `{async_note}` in\n{said}");
+    }
+    assert!(!said.contains("skip   later") && !said.contains("skip   boxed"), "async functions are fuzzed now: {said}");
 
     // expected panics: the `# Panics` section, and kfuzz.toml
     let tsv = fs::read_to_string(root.join("fuzz/auto-harnesses.tsv")).unwrap();
@@ -182,9 +217,23 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     assert!(src("auto_hidden").contains("auto_it::hidden(a0)"), "a re-exported function is called by its public path");
     assert!(src("auto_nested__deep").contains("auto_it::nested::deep(a0)"));
 
+    // async targets: awaited on the runtime, seed after the arguments, a hang is a finding unless allowed
+    let boxed = src("auto_boxed");
+    assert!(boxed.contains("let a0 = input.any();") && boxed.contains("let seed = input.bytes::<8>();"), "{boxed}");
+    assert!(boxed.contains("kfuzz::rt::block_on(seed, async {") && boxed.contains("auto_it::boxed(a0).await"), "a function returning impl Future is awaited:\n{boxed}");
+    assert!(src("auto_later").contains("auto_it::later().await"));
+    let serve = src("auto_serve");
+    assert!(serve.contains("kfuzz::rt::block_on_expecting_hang(seed, async {"), "{serve}");
+    assert!(!src("auto_parse").contains("block_on") && !src("auto_parse").contains("bytes::<8>"), "sync targets start no runtime");
+
+    // an async target switches kfuzz's tokio feature on for both engines and seeds Tokio's scheduler
+    let toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).unwrap();
+    assert!(toml.contains("# kfuzz: async targets") && toml.contains("\"kfuzz/tokio\""), "{toml}");
+    assert!(toml.contains("[profile.kfuzz-libafl.package.tokio]") && toml.contains("--cfg=tokio_unstable"), "{toml}");
+
     // the manifest builds all of them
     let manifest = fs::read_to_string(root.join("fuzz/Cargo.toml")).unwrap();
-    for n in want.iter().map(String::as_str).chain(["check_add"]) {
+    for n in want.iter().map(String::as_str).chain(["check_add", "check_slow"]) {
         assert!(manifest.contains(&format!("name = \"{n}\"")), "{n} in\n{manifest}");
     }
 
@@ -200,6 +249,7 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     assert!(root.join("fuzz/fuzz_targets/check_add.rs").is_file());
     let manifest = fs::read_to_string(root.join("fuzz/Cargo.toml")).unwrap();
     assert!(manifest.contains("name = \"check_add\"") && !manifest.contains("auto_parse"), "{manifest}");
+    assert!(manifest.contains("\"kfuzz/tokio\""), "the hand-written async harness still needs the runtime:\n{manifest}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -214,7 +264,7 @@ fn fuzz_picks_auto_harnesses_by_name_or_by_function_path() {
 
     // a fake fuzzer that records what it was asked to run
     let fake = root.join("fake-fuzz.sh");
-    fs::write(&fake, "#!/bin/sh\necho \"$*\" >> \"$KFUZZ_TEST_CALLS\"\necho 'Done 1 runs in 1 second(s)'\n").unwrap();
+    fs::write(&fake, "#!/bin/sh\necho \"$* RUSTFLAGS=[$RUSTFLAGS]\" >> \"$KFUZZ_TEST_CALLS\"\necho 'Done 1 runs in 1 second(s)'\n").unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let calls = root.join("calls");
     let run = |harness: &str| {
@@ -244,7 +294,11 @@ fn fuzz_picks_auto_harnesses_by_name_or_by_function_path() {
     assert_eq!(code, Some(1));
     assert!(said.contains("no harness named `no::such`") && said.contains("auto_parse") && said.contains("check_add"), "{said}");
 
-    // with no filter every target runs: the hand-written one and all seven auto ones
+    // an async crate: `cargo fuzz` is given the cfg that seeds the scheduler, on top of whatever RUSTFLAGS it had
+    let (_, _, ran) = run("check_slow");
+    assert!(ran.contains("RUSTFLAGS=[--cfg=tokio_unstable]"), "{ran}");
+
+    // with no filter every target runs: the hand-written ones and all the auto ones
     let _ = fs::remove_file(&calls);
     let out = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz"))
         .args(["fuzz", "--fuzz-time", "1", "-j", "1", "--fuzz-cmd"])
@@ -256,7 +310,7 @@ fn fuzz_picks_auto_harnesses_by_name_or_by_function_path() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let ran = fs::read_to_string(&calls).unwrap_or_else(|e| panic!("the fake fuzzer never ran ({e}):\n{}", text(&out)));
-    assert_eq!(ran.lines().count(), 8, "{ran}");
+    assert_eq!(ran.lines().count(), names(&root).len() + 2, "{ran}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -286,4 +340,33 @@ fn a_crate_without_a_library_says_to_use_no_auto() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("--no-auto"), "{}", text(&out));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn only_crates_with_async_targets_get_the_tokio_cfg_in_the_rustflags_of_cargo_fuzz() {
+    let run = |test: &str, harness_src: &str, existing: Option<&str>| -> String {
+        let root = scratch(test);
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"cfg-test\"\nversion = \"0.1.0\"\n\n[dependencies]\nkfuzz = { path = \"../kfuzz\" }\n").unwrap();
+        fs::write(root.join("src/proofs.rs"), harness_src).unwrap();
+        let init = kfuzz(&root, &["init", "--no-auto"]);
+        assert_eq!(init.status.code(), Some(0), "{}", text(&init));
+        let fake = root.join("fake-fuzz.sh");
+        fs::write(&fake, "#!/bin/sh\necho \"[$RUSTFLAGS]\" > \"$KFUZZ_TEST_CALLS\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz"));
+        cmd.args(["fuzz", "--fuzz-time", "1", "--fuzz-cmd"]).arg(&fake).arg("--root").arg(&root).env("KFUZZ_TEST_CALLS", root.join("rustflags"));
+        match existing {
+            Some(v) => cmd.env("RUSTFLAGS", v),
+            None => cmd.env_remove("RUSTFLAGS"),
+        };
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let flags = fs::read_to_string(root.join("rustflags")).unwrap().trim().to_string();
+        let _ = fs::remove_dir_all(&root);
+        flags
+    };
+    assert_eq!(run("cfg-sync", "#[kfuzz::harness(crate::f)]\nfn check_f() {}\n", None), "[]");
+    assert_eq!(run("cfg-sync-env", "#[kfuzz::harness(crate::f)]\nfn check_f() {}\n", Some("-Cdebuginfo=0")), "[-Cdebuginfo=0]", "RUSTFLAGS the user set are not touched");
+    assert_eq!(run("cfg-async", "#[kfuzz::harness(crate::f)]\nasync fn check_f() {}\n", None), "[--cfg=tokio_unstable]");
+    assert_eq!(run("cfg-async-env", "#[kfuzz::harness(crate::f)]\nasync fn check_f() {}\n", Some("-Cdebuginfo=0")), "[-Cdebuginfo=0 --cfg=tokio_unstable]");
 }

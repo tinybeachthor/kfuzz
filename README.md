@@ -105,14 +105,14 @@ nightly writes another.
   arrays and tuples of those, `&T`, `&mut T`, `&[T]`, `&str`, and your structs
   and enums with `#[derive(kfuzz::Arbitrary)]`.
 - **Which not, and why.** `init` prints every public function it left out with
-  the reason: generic, `async` (until the Tokio phase), `unsafe`, non-Rust ABI,
-  takes `self`, a type from another crate, a type without `Arbitrary`, an array
+  the reason: generic, `unsafe`, non-Rust ABI, takes `self`, a type from another crate, a type without `Arbitrary`, an array
   that is too long, and so on. Functions that have a hand-written
   `#[kfuzz::harness]` are left to it.
 - **How the target is written.** It never spells a type: `let a0 = input.any();`
   and the call to the function decides what `a0` is. Arguments are decoded in
   parameter order, so the byte layout of a function is the layout of its
-  signature. The return value is dropped.
+  signature. The return value is dropped. An `async fn`, or a function that
+  returns an `impl Future`, is awaited on kfuzz's runtime (see Async code).
 - **The oracle is the panic**: arithmetic overflow, out-of-bounds indexing,
   `unwrap`, `assert!`, and `ensures` clauses of contracts. Contract
   preconditions are filtered like in a hand-written harness, through the
@@ -128,6 +128,7 @@ nightly writes another.
   ```toml
   skip = ["internal::dangerous"]    # never fuzz these
   expect_panic = ["parse::strict"]  # panics are not findings (as with `# Panics`)
+  expect_hang = ["serve"]           # an async fn that is not meant to complete
   ```
 
   Paths are relative to the crate root; `crate::` and the crate's own name in
@@ -137,6 +138,55 @@ nightly writes another.
   rewrites them and deletes the ones of functions that are gone (only files it
   generated, recognised by their first comment line). Corpora under
   `fuzz/corpus/` are never touched.
+
+**Async code.** An `async fn` target runs under `kfuzz::rt::block_on`: a fresh
+single-threaded Tokio runtime for every input, with **paused time**. Virtual
+time jumps forward whenever no task is ready, so a `sleep` of 30 s or a timeout
+of an hour costs microseconds, and the same input behaves the same way every
+time.
+
+- **Interleavings.** Which ready task runs first, and which branch `select!`
+  takes when several are ready, come from a scheduler seeded with the 8 bytes
+  after the arguments. The fuzzer explores interleavings by mutating them, and
+  a crash replays: the same input gives the same order. Tokio's seed API needs
+  `--cfg tokio_unstable`; `init` sets it for the fuzz crate (for `--engine
+  libafl` in the build profile, for `cargo fuzz` through the `RUSTFLAGS` that
+  `cargo kfuzz fuzz` passes on, added to any you have set). Built without it,
+  `kfuzz::rt::SEEDED` is `false`: everything still runs, but those choices are
+  random per run and a crash may not replay.
+- **Hangs.** If the future is still pending after one virtual hour, nothing is
+  left that could wake it: a mutex locked twice, a channel nobody sends on, a
+  lost wakeup. `block_on` panics with `kfuzz: never completes`, which counts as
+  a crash and is not swallowed by `# Panics` or `expect_panic` (`expecting_panic`
+  never swallows a panic whose message starts with `kfuzz:`). `expect_hang` in `kfuzz.toml`
+  marks a function that is meant not to complete, such as a server loop.
+- **Hand-written harnesses.** Write the harness as `async fn` to say that its
+  target is async. The harness itself still becomes a plain
+  `fn(&mut kfuzz::Input)`, so nothing else changes. `#[kfuzz::contract]` works on
+  `async fn` too: the checks run around the awaited body, and `__kfuzz_pre_<f>`
+  stays a plain predicate.
+
+  ```rust
+  #[kfuzz::contract(requires(n != 99))]   // a harness's target needs a contract; it may be empty
+  pub async fn fetch(n: u8) -> u8 { /* ... */ }
+
+  #[kfuzz::harness(crate::fetch)]
+  async fn check_fetch(n: u8) {}
+  ```
+- **Setup.** `init` turns on kfuzz's `tokio` feature in the fuzz crate when any
+  target is async. Your own crate need not enable it: a crate with async
+  harnesses builds without the feature, and running one then panics with a
+  message that says what to enable. Tokio comes from kfuzz, so a crate that does
+  not depend on Tokio can have async targets too (they run on this runtime).
+- **Speed.** A trivial async target ran at about 160 000 executions a second
+  with `--engine libafl` (macOS arm64; the runtime is built for each input).
+- **Limits.** Only what Tokio schedules on one thread is explored. Not covered:
+  a multi-threaded runtime, OS threads, `spawn_blocking` (`block_in_place`
+  panics on this runtime), real sockets and files, `std::time` and
+  `std::thread::sleep` (real time, so not deterministic), and interleavings that
+  need preemption between two awaits' worth of work (that takes loom or
+  shuttle). A future that loops without ever yielding hangs the process instead
+  of being reported by `block_on`; the fuzzer's own timeout is what ends it.
 
 **Byte layout.** `kfuzz::Input` decodes values from a flat byte string:
 integers and floats little-endian at their natural width, `bool` one byte,
@@ -252,10 +302,10 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 30 unit tests and 27 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 4 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Not tried on a real crate. |
+| `cargo-kfuzz` | 35 unit tests and 28 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Not tried on a real crate. |
 | `kfuzz-libafl` | 40 unit tests (command line, file naming and corpus writing, compare narrowing, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the clean harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort). |
-| `kfuzz` runtime | 6 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else). |
-| `kfuzz-macros` | 22 unit tests check the expansion (generated items, parameter order, the derive for structs, enums and generics, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated code under `deny(warnings)`. |
+| `kfuzz` runtime | 6 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else), and for async 10 tests of `rt::block_on` (virtual time, task order, a hang after one virtual hour, a lost wakeup, seeded `select!` replay) and 5 of the generated async contracts and harnesses. |
+| `kfuzz-macros` | 26 unit tests check the expansion (generated items, parameter order, the derive for structs, enums and generics, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated code under `deny(warnings)`. |
 | not verified | Linux (only macOS was tried); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); many harnesses at scale; a large codebase. |
 
 ## Known limitations
@@ -269,7 +319,7 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 - **Contracts:** free functions only (no `self`). Parameters must be plain
   identifiers. `ensures` may mention parameters only if they are `Copy` or
   references. `old(..)` isn't supported yet. `const` is dropped (the checks
-  panic with formatted messages). **`async fn` is rejected** for now.
+  panic with formatted messages). `async fn` is supported (see Async code).
 - **Hand-written harness inputs** must be `Clone`, for the precondition filter.
   Supported types: numbers, bool, char, arrays and tuples (up to 4 for the
   auto-harnesses), `Option`, `Vec`, `Box`, `String`, and `#[derive(kfuzz::Arbitrary)]`
@@ -279,8 +329,9 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   implementation yet.
 - **Auto-harnesses** cover free functions and `self`-less associated functions
   of inherent impls. Not yet: methods (`&self`, `&mut self`), trait
-  implementations, generic functions, `Self` as a parameter type, `async fn`
-  (Tokio phase), and what a function returns is not recorded. They need a
+  implementations, generic functions, `Self` as a parameter type, a function
+  that returns a boxed or pinned future (only `async fn` and `-> impl Future`
+  are awaited), and what a function returns is not recorded. They need a
   nightly rustdoc: the JSON format changes with the nightly, so `cargo-kfuzz`
   accepts exactly one (`rustdoc-types` 0.61, format 61).
 - **Hand-written discovery** is a text scan of file modules under `src/`.
@@ -296,7 +347,7 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 
 Planned, in order, one phase at a time (none of it exists yet except where
 noted): ~~auto-generated harnesses for public functions and richer input types
-(`Vec`, `String`, derive)~~ (done); Tokio async harnesses on a deterministic runtime;
+(`Vec`, `String`, derive)~~ (done); ~~Tokio async harnesses on a deterministic runtime~~ (done);
 **MIR-level concolic execution** (a rustc driver that instruments MIR, Z3 over
 the recorded path) for what the gradient stage cannot solve, such as the CRC
 case above; an exploration loop that repeats fuzz, gradient and concolic rounds
