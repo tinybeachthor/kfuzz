@@ -39,6 +39,7 @@ use crate::concolic::{self, ConcolicStage};
 use crate::files;
 use crate::gradient::{self, GradientStage};
 use crate::narrow::NarrowCmps;
+use crate::plateau::{self, Plateau};
 
 /// Exit status libFuzzer uses when it finds a failing input.
 const EXIT_CRASH: i32 = 77;
@@ -161,7 +162,7 @@ fn status_line(s: &str) {
 }
 
 fn deadline_passed() -> bool {
-    std::env::var(DEADLINE_ENV).ok().and_then(|v| v.parse::<u128>().ok()).is_some_and(|d| now_ms() >= d)
+    plateau::deadline_passed()
 }
 
 /// Writes the corpus entries that aren't on disk yet into the first corpus directory.
@@ -268,6 +269,17 @@ where
     }
 
     let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog));
+    if let Some(d) = std::env::var(DEADLINE_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
+        plateau::set_deadline_ms(d);
+    }
+    if let Some(path) = &o.concolic_state {
+        concolic::load_memory(path);
+    }
+    let save_memory = || {
+        if let Some(path) = &o.concolic_state {
+            concolic::save_memory(path);
+        }
+    };
     let mut stages = tuple_list!(
         ShadowTracingStage::new(),
         NarrowCmps,
@@ -280,6 +292,9 @@ where
     let started = std::time::Instant::now();
     let start_execs = *state.executions();
     let mut last_sync = std::time::Instant::now();
+    let mut plateau = Plateau::new(Duration::from_millis(o.plateau_ms), state.corpus().count(), started);
+    let concolic_on = concolic::active();
+    let mut fixpoint = None;
     loop {
         if let Some(runs) = o.runs {
             if *state.executions() - start_execs >= runs {
@@ -292,11 +307,18 @@ where
         if o.runs != Some(0) {
             fuzzer.fuzz_loop_for(&mut stages, &mut executor, &mut state, &mut mgr, 32)?;
         }
-        if let Some(dir) = &corpus_dir {
-            if last_sync.elapsed() >= Duration::from_secs(2) || o.runs == Some(0) {
+        let now = std::time::Instant::now();
+        plateau.observe(state.corpus().count(), now);
+        if last_sync.elapsed() >= Duration::from_secs(2) || o.runs == Some(0) {
+            if let Some(dir) = &corpus_dir {
                 sync_corpus(&state, dir, &mut known);
-                last_sync = std::time::Instant::now();
             }
+            save_memory();
+            last_sync = std::time::Instant::now();
+        }
+        if o.fixpoint && plateau.fixpoint(state.corpus().count(), o.gradient, concolic_on, now) {
+            fixpoint = Some(plateau.quiet_for(now));
+            break;
         }
         if o.runs == Some(0) {
             break;
@@ -304,6 +326,13 @@ where
     }
     if let Some(dir) = &corpus_dir {
         sync_corpus(&state, dir, &mut known);
+    }
+    save_memory();
+    if let Some(quiet) = fixpoint {
+        eprintln!(
+            "kfuzz-libafl: fixpoint: every corpus entry has been through the solver stages and nothing new was found for {:.1}s",
+            quiet.as_secs_f64()
+        );
     }
     if let Some(line) = gradient::stats().summary() {
         eprintln!("kfuzz-libafl: {line}");

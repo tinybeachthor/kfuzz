@@ -10,6 +10,13 @@
 //!   -gradient=0|1        the comparison-solving stage (default 1; this engine's own flag)
 //!   -concolic=0|1        the concolic stage: needs the concolic build of the target, whose
 //!                        path is in KFUZZ_CONCOLIC_BIN (default 0; this engine's own flag)
+//!   -plateau_ms=N        the solver stages (gradient, concolic) wait until havoc has found
+//!                        nothing for N ms or a fifth of the run so far, whichever is longer
+//!                        (default 1000; 0: they run on every entry at once)
+//!   -fixpoint=0|1        stop once the solver stages have seen every corpus entry and
+//!                        nothing new has turned up for that long (default 0)
+//!   -concolic_state=F    what the concolic stage learned (directions taken, answers per
+//!                        question) is read from F at the start and written back to it
 //!   DIR...               corpus directories; new inputs go to the first
 //!   FILE...              replay these inputs once and exit
 //! Any other `-flag=value` is accepted and ignored (with a note), so scripts written
@@ -27,6 +34,9 @@ pub struct Options {
     pub max_len: usize,
     pub gradient: bool,
     pub concolic: bool,
+    pub plateau_ms: u64,
+    pub fixpoint: bool,
+    pub concolic_state: Option<PathBuf>,
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub ignored: Vec<String>,
@@ -43,6 +53,9 @@ impl Default for Options {
             max_len: 4096,
             gradient: true,
             concolic: false,
+            plateau_ms: 1000,
+            fixpoint: false,
+            concolic_state: None,
             dirs: Vec::new(),
             files: Vec::new(),
             ignored: Vec::new(),
@@ -72,6 +85,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 "max_len" => o.max_len = number(name, value)?.max(1) as usize,
                 "gradient" => o.gradient = number(name, value)? != 0,
                 "concolic" => o.concolic = number(name, value)? != 0,
+                "plateau_ms" => o.plateau_ms = number(name, value)?,
+                "fixpoint" => o.fixpoint = number(name, value)? != 0,
+                "concolic_state" if !value.is_empty() => o.concolic_state = Some(PathBuf::from(value)),
                 _ => o.ignored.push(a.clone()),
             }
         } else {
@@ -130,6 +146,15 @@ mod tests {
         assert!(parse(args(&["-concolic=1"])).unwrap().concolic);
         assert!(!parse(args(&["-concolic=0"])).unwrap().concolic);
         assert!(parse(args(&["-concolic=x"])).is_err());
+    }
+
+    #[test]
+    fn the_solvers_wait_a_second_of_quiet_unless_told_otherwise() {
+        let o = parse(args(&[])).unwrap();
+        assert_eq!((o.plateau_ms, o.fixpoint, o.concolic_state), (1000, false, None));
+        let o = parse(args(&["-plateau_ms=0", "-fixpoint=1", "-concolic_state=/tmp/s.tsv"])).unwrap();
+        assert_eq!((o.plateau_ms, o.fixpoint, o.concolic_state), (0, true, Some(PathBuf::from("/tmp/s.tsv"))));
+        assert!(o.ignored.is_empty());
     }
 
     #[test]

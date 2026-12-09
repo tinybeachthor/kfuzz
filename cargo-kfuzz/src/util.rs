@@ -37,16 +37,29 @@ pub fn kfuzz_dep_line(manifest: &str) -> String {
 /// The `kfuzz-libafl` dependency line (optional: only the `libafl` feature uses it),
 /// derived from the crate's `kfuzz` line: same path prefix or version.
 pub fn kfuzz_libafl_dep_line(manifest: &str) -> String {
+    sibling_dep_line(manifest, "kfuzz-libafl", true)
+}
+
+/// The `kfuzz-sym` dependency line, derived the same way. Not optional: the concolic build
+/// builds it on its own first (`cargo build -p kfuzz-sym`), which needs it in the graph
+/// whatever the features (it is small and has no dependencies).
+pub fn kfuzz_sym_dep_line(manifest: &str) -> String {
+    sibling_dep_line(manifest, "kfuzz-sym", false)
+}
+
+/// A dependency on the kfuzz crate `name`, from the crate's own `kfuzz` line.
+fn sibling_dep_line(manifest: &str, name: &str, optional: bool) -> String {
+    let suffix = name.strip_prefix("kfuzz").unwrap_or(name);
     let line = kfuzz_dep_line(manifest);
     let value = line.split_once('=').map_or("\"0.1\"", |(_, v)| v).trim().to_string();
     let mut table = if value.starts_with('{') { value.trim_start_matches('{').trim_end_matches('}').trim().to_string() } else { format!("version = {value}") };
     if let Some(i) = table.find("path = \"") {
         let s = i + 8;
         if let Some(j) = table[s..].find('"') {
-            table.insert_str(s + j, "-libafl");
+            table.insert_str(s + j, suffix);
         }
     }
-    // kfuzz's own features (e.g. macros) don't exist on kfuzz-libafl
+    // kfuzz's own features (e.g. macros) don't exist on the other crates
     if let Some(i) = table.find("features = [") {
         if let Some(j) = table[i..].find(']') {
             let mut end = i + j + 1;
@@ -58,7 +71,7 @@ pub fn kfuzz_libafl_dep_line(manifest: &str) -> String {
     }
     let parts: Vec<&str> = table.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
     let table = parts.join(", ");
-    format!("kfuzz-libafl = {{ {table}, optional = true }}")
+    format!("{name} = {{ {table}{} }}", if optional { ", optional = true" } else { "" })
 }
 
 #[cfg(test)]
@@ -82,5 +95,11 @@ mod tests {
         assert_eq!(kfuzz_libafl_dep_line(feat), "kfuzz-libafl = { version = \"0.2\", default-features = false, optional = true }");
         // no kfuzz line at all: same fallback as the kfuzz dependency
         assert_eq!(kfuzz_libafl_dep_line(""), "kfuzz-libafl = { version = \"0.1\", optional = true }");
+    }
+
+    #[test]
+    fn the_runtime_dependency_follows_the_kfuzz_one_and_is_not_optional() {
+        assert_eq!(kfuzz_sym_dep_line("[dependencies]\nkfuzz = { path = \"../kfuzz\" }\n"), "kfuzz-sym = { path = \"../../kfuzz-sym\" }");
+        assert_eq!(kfuzz_sym_dep_line("[dependencies]\nkfuzz = \"0.2\"\n"), "kfuzz-sym = { version = \"0.2\" }");
     }
 }

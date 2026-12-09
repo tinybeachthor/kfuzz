@@ -4,9 +4,12 @@
 //!   cargo kfuzz init                      generate fuzz/ targets: your #[kfuzz::harness] fns,
 //!                                         plus one auto-harness per public function kfuzz can feed
 //!   cargo kfuzz fuzz                      fuzz every target
+//!   cargo kfuzz explore                   fuzz + gradient + concolic rounds until nothing new,
+//!                                         then the closure report
 
 mod auto;
 mod discover;
+mod explore;
 mod fuzzout;
 mod gen;
 mod proc;
@@ -20,7 +23,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: cargo kfuzz <init|fuzz> [options]
+usage: cargo kfuzz <init|fuzz|explore> [options]
+
+  init      generate fuzz/: a target per #[kfuzz::harness], and auto-harnesses
+  fuzz      fuzz every target for --time seconds
+  explore   per target, rounds of the libafl engine with the gradient and concolic
+            stages until a round takes no new MIR branch direction (or --time runs
+            out); then cut the corpus down to the inputs that keep that coverage, and
+            report every branch direction of the crate not taken, with the reason
+            (.kfuzz/explore/report.json). Needs what --concolic needs.
 
 options:
   --root DIR            crate root (default: .)
@@ -30,7 +41,10 @@ options:
                         (auto-harnesses read rustdoc's JSON, which needs a nightly
                         toolchain and a library target; skips and expected panics are
                         configured in kfuzz.toml)
-  --fuzz-time SECS      fuzzing budget per harness (default: 300)
+  --time SECS           budget per harness (default: 300; explore stops earlier at
+                        a fixpoint); --fuzz-time is the same
+  --keep-corpus         explore: leave the corpus as the rounds left it (by default
+                        it is cut down to the inputs that keep its MIR coverage)
   -j, --jobs N          harnesses to run at once (default: all CPUs);
                         1 = one at a time, with live fuzzer output
   --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")
@@ -54,6 +68,9 @@ struct Opts {
     engine: Engine,
     auto: bool,
     concolic: bool,
+    /// `--engine` was given (explore refuses libfuzzer, but not the default).
+    engine_set: bool,
+    keep_corpus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +93,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         engine: Engine::Libfuzzer,
         auto: true,
         concolic: false,
+        engine_set: false,
+        keep_corpus: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -83,7 +102,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         match a.as_str() {
             "--root" => o.root = PathBuf::from(val(a)?),
             "--harness" => o.harness = Some(val(a)?),
-            "--fuzz-time" => o.fuzz_time = val(a)?.parse().map_err(|_| "--fuzz-time: not a number")?,
+            "--fuzz-time" | "--time" => o.fuzz_time = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?,
+            "--keep-corpus" => o.keep_corpus = true,
             "-j" | "--jobs" => {
                 let n: usize = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?;
                 if n == 0 {
@@ -98,6 +118,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--concolic" => o.concolic = true,
             "--fuzz-cmd" => o.fuzz_cmd = split(&val(a)?),
             "--engine" => {
+                o.engine_set = true;
                 o.engine = match val(a)?.as_str() {
                     "libfuzzer" => Engine::Libfuzzer,
                     "libafl" => Engine::Libafl,
@@ -120,6 +141,7 @@ fn main() {
         Some((cmd, rest)) => parse_opts(rest).and_then(|o| match cmd.as_str() {
             "init" => init(&o).map(|()| 0),
             "fuzz" => fuzz(&o),
+            "explore" => explore::explore(&o),
             "triage" | "assist" => Err(format!("`{cmd}` was part of the Kani pipeline, which has been removed; `cargo kfuzz fuzz` runs everything now")),
             "help" | "-h" | "--help" => {
                 println!("{USAGE}");
@@ -264,7 +286,7 @@ fn init(o: &Opts) -> Result<(), String> {
         println!("  skip   {}: {}", s.path, s.reason);
     }
     let tokio = hand.iter().any(|h| h.is_async) || targets.iter().any(|t| t.is_async);
-    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &names, tokio);
+    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &util::kfuzz_sym_dep_line(&manifest), &names, tokio);
     fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
     println!(
         "wrote {} fuzz target(s) to {}: {} hand-written, {} auto ({} public function(s) skipped)",
@@ -386,12 +408,34 @@ fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings,
         state_dir(o).display()
     );
     fs::create_dir_all(state_dir(o).join("logs")).map_err(|e| e.to_string())?;
+    let kinds = run_jobs(jobs, workers, &|job, say| fuzz_one(o, job, false, say), &|kind| kind.label().to_string())?;
+    let mut found = Findings::default();
+    for (job, kind) in jobs.iter().zip(kinds.iter()) {
+        if let Some(kind) = kind {
+            record(&mut found, &job.name, *kind);
+        }
+    }
+    Ok(found)
+}
 
+/// What `run_jobs` runs per job: the job, and a sink for the lines to print under it.
+type JobFn<'a, T> = dyn Fn(&FuzzJob, &mut dyn FnMut(String)) -> Result<T, String> + Sync + 'a;
+
+/// Runs `work` on each job, `workers` at a time, and prints one block per job as it
+/// finishes: `[n/N] name: <head of its result> (seconds)`, then the lines it said (so
+/// concurrent finishes don't interleave). The first `Err` stops the jobs not yet started
+/// and is returned; otherwise each job's result, in job order.
+fn run_jobs<T: Send>(
+    jobs: &[FuzzJob],
+    workers: usize,
+    work: &JobFn<'_, T>,
+    head: &(dyn Fn(&T) -> String + Sync),
+) -> Result<Vec<Option<T>>, String> {
     let next = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let print = Mutex::new(());
-    let kinds: Mutex<Vec<Option<fuzzout::Kind>>> = Mutex::new(vec![None; jobs.len()]);
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
     let error: Mutex<Option<String>> = Mutex::new(None);
 
     std::thread::scope(|s| {
@@ -406,16 +450,15 @@ fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings,
                     }
                     let started = Instant::now();
                     let mut lines: Vec<String> = Vec::new();
-                    match fuzz_one(o, job, false, &mut |l| lines.push(l)) {
-                        Ok(kind) => {
-                            lock(&kinds)[i] = Some(kind);
+                    match work(job, &mut |l| lines.push(l)) {
+                        Ok(result) => {
                             let n = finished.fetch_add(1, Ordering::SeqCst) + 1;
-                            // One block per harness, so concurrent finishes don't interleave.
                             let _p = lock(&print);
-                            println!("[{n}/{}] {}: {} ({}s)", jobs.len(), job.name, kind.label(), started.elapsed().as_secs());
+                            println!("[{n}/{}] {}: {} ({}s)", jobs.len(), job.name, head(&result), started.elapsed().as_secs());
                             for l in lines {
                                 println!("  {l}");
                             }
+                            lock(&results)[i] = Some(result);
                         }
                         Err(e) => {
                             stop.store(true, Ordering::SeqCst);
@@ -430,13 +473,7 @@ fn fuzz_parallel(o: &Opts, jobs: &[FuzzJob], workers: usize) -> Result<Findings,
     if let Some(e) = lock(&error).take() {
         return Err(e);
     }
-    let mut found = Findings::default();
-    for (job, kind) in jobs.iter().zip(lock(&kinds).iter()) {
-        if let Some(kind) = kind {
-            record(&mut found, &job.name, *kind);
-        }
-    }
-    Ok(found)
+    Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Runs one harness and reports on it through `say`: the fuzzer's output goes to the
@@ -546,7 +583,7 @@ fn mir_dir() -> Result<PathBuf, String> {
     }
 }
 
-fn run_cargo(mut cmd: Command, what: &str, log: &Path) -> Result<(), String> {
+fn run_cargo(mut cmd: Command, what: &str, log: &Path) -> Result<String, String> {
     cmd.stdin(std::process::Stdio::null());
     let out = proc::run(cmd, Duration::from_secs(BUILD_SLACK), Duration::from_secs(10)).map_err(|e| match e {
         proc::RunError::Spawn(e) => format!("could not run cargo: {e}"),
@@ -557,7 +594,7 @@ fn run_cargo(mut cmd: Command, what: &str, log: &Path) -> Result<(), String> {
     }
     fs::write(log, &out.output).map_err(|e| format!("write {}: {e}", log.display()))?;
     if out.success {
-        return Ok(());
+        return Ok(out.output);
     }
     let tail: Vec<&str> = out.output.lines().rev().take(15).collect();
     let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -596,23 +633,54 @@ fn build_concolic(o: &Opts, jobs: &[FuzzJob]) -> Result<(), String> {
     if fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
         let _ = fs::remove_dir_all(concolic_dir(&root));
     }
-    let mut cmd = Command::new("cargo");
-    cmd.arg(toolchain(o))
-        .args(["build", "--profile", gen::CONCOLIC_PROFILE, "-Zprofile-rustflags", "--no-default-features", "--features", "concolic"])
-        .arg("--target-dir")
-        .arg(concolic_dir(&root))
-        .current_dir(root.join("fuzz"))
-        .env("RUSTC_WRAPPER", &driver)
-        .env("KFUZZ_INSTRUMENT", &instrument)
-        .env("KFUZZ_INVENTORY_DIR", inventory_dir(&root))
-        .env("CARGO_INCREMENTAL", "0");
+    let cargo = || {
+        let mut cmd = Command::new("cargo");
+        cmd.arg(toolchain(o))
+            .args(["build", "--profile", gen::CONCOLIC_PROFILE, "-Zprofile-rustflags", "--message-format=json-render-diagnostics"])
+            .arg("--target-dir")
+            .arg(concolic_dir(&root))
+            .current_dir(root.join("fuzz"))
+            .env("RUSTC_WRAPPER", &driver)
+            .env("KFUZZ_INSTRUMENT", &instrument)
+            .env("KFUZZ_INVENTORY_DIR", inventory_dir(&root))
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    let logs = state_dir(o).join("logs");
+    // The hooks are in kfuzz-sym, and an instrumented crate that does not use kfuzz would not
+    // load it: kfuzz-rustc makes each one load it by path, so it is built first.
+    let mut sym = cargo();
+    sym.args(["-p", "kfuzz-sym"]);
+    let out = run_cargo(sym, "building kfuzz-sym for the concolic targets (was fuzz/ generated by this version? run `cargo kfuzz init` again: the fuzz crate depends on kfuzz-sym now)", &logs.join("build-concolic-runtime.log"))?;
+    let rlib = artifact(&out, "kfuzz-sym").ok_or("building kfuzz-sym for the concolic targets: cargo named no library")?;
+    let mut cmd = cargo();
+    cmd.args(["--no-default-features", "--features", "concolic"]).env("KFUZZ_SYM_RLIB", &rlib);
     for j in jobs {
         cmd.args(["--bin", &j.name]);
     }
     println!("building {} concolic target(s) (log: {}/logs/build-concolic.log)", jobs.len(), state_dir(o).display());
-    run_cargo(cmd, "building the concolic targets (was fuzz/ generated by this version? run `cargo kfuzz init` again; the crate under test must build with the nightly of kfuzz-rustc)", &state_dir(o).join("logs").join("build-concolic.log"))?;
+    let out = run_cargo(cmd, "building the concolic targets (was fuzz/ generated by this version? run `cargo kfuzz init` again; the crate under test must build with the nightly of kfuzz-rustc)", &logs.join("build-concolic.log"))?;
+    // the targets must link the very kfuzz-sym the crates were made to load: two copies
+    // would mean two recorders, and traces missing half their events
+    match artifact(&out, "kfuzz-sym") {
+        Some(again) if again != rlib => return Err(format!("the concolic build made a second kfuzz-sym ({again}, besides {rlib}): please report this")),
+        _ => {}
+    }
     fs::create_dir_all(concolic_dir(&root)).map_err(|e| e.to_string())?;
     fs::write(&stamp_file, stamp).map_err(|e| format!("write {}: {e}", stamp_file.display()))
+}
+
+/// The library file cargo reported for `package` in its JSON messages: the `.rmeta`
+/// when there is one (cargo may leave only a metadata stub in the `.rlib`; the full
+/// metadata a dependent crate compiles against is in the `.rmeta`), else the `.rlib`.
+fn artifact(cargo_output: &str, package: &str) -> Option<String> {
+    cargo_output.lines().filter(|l| l.starts_with('{')).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|v| {
+        if v["reason"] != "compiler-artifact" || v["target"]["name"] != package.replace('-', "_") && v["target"]["name"] != package {
+            return None;
+        }
+        let files: Vec<&str> = v["filenames"].as_array()?.iter().filter_map(|f| f.as_str()).collect();
+        files.iter().find(|f| f.ends_with(".rmeta")).or_else(|| files.iter().find(|f| f.ends_with(".rlib"))).map(|f| f.to_string())
+    })
 }
 
 /// The crates `kfuzz-rustc` instruments: the crate under test, `kfuzz`, and each generated
@@ -681,6 +749,20 @@ mod tests {
         let jobs: Vec<FuzzJob> = ["auto_f", "check-g"].iter().map(|n| FuzzJob { name: n.to_string() }).collect();
         assert_eq!(instrument_list("my_crate", &jobs), "my_crate,kfuzz,auto_f,check_g");
         assert_eq!(instrument_list("my_crate", &[]), "my_crate,kfuzz");
+    }
+
+    #[test]
+    fn the_runtime_library_is_read_from_cargo_s_messages() {
+        let out = concat!(
+            "   Compiling kfuzz-sym v0.1.0\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"kfuzz_sym","kind":["lib"]},"filenames":["/t/deps/libkfuzz_sym-1.rmeta","/t/deps/libkfuzz_sym-1.rlib"]}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"other","kind":["lib"]},"filenames":["/t/deps/libother-2.rlib"]}"#,
+            "\n{not json\n",
+        );
+        assert_eq!(artifact(out, "kfuzz-sym").as_deref(), Some("/t/deps/libkfuzz_sym-1.rmeta"));
+        assert_eq!(artifact(out, "other").as_deref(), Some("/t/deps/libother-2.rlib"), "no .rmeta: the .rlib");
+        assert_eq!(artifact(out, "missing"), None);
     }
 
     #[test]

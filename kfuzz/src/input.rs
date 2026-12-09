@@ -7,6 +7,9 @@ use crate::Arbitrary;
 /// valid input.
 pub struct Input<'a> {
     data: &'a [u8],
+    /// Where the next value starts, as if the input were long enough: past the end it
+    /// keeps counting, so that a value read there has the offset it would have in a
+    /// longer input.
     pos: usize,
 }
 
@@ -19,12 +22,15 @@ impl<'a> Input<'a> {
     pub fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let mut out = [0u8; N];
         let avail = self.remaining().min(N);
-        out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+        if avail > 0 {
+            out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+        }
         // the one place input bytes enter the program: the concolic trace learns that
-        // these bytes are input bytes `pos..pos + avail`
+        // these are input bytes `pos..pos + N`, the padding included, so the solver can
+        // ask for a longer input when a value read past the end matters
         #[cfg(feature = "concolic")]
-        kfuzz_sym::input(out.as_ptr(), self.pos, avail);
-        self.pos += avail;
+        kfuzz_sym::input(out.as_ptr(), self.pos, N);
+        self.pos += N;
         out
     }
 
@@ -32,12 +38,13 @@ impl<'a> Input<'a> {
         T::arbitrary(self)
     }
 
+    /// The input bytes read so far (at most the input's length).
     pub fn consumed(&self) -> usize {
-        self.pos
+        self.pos.min(self.data.len())
     }
 
     pub fn remaining(&self) -> usize {
-        self.data.len() - self.pos
+        self.data.len().saturating_sub(self.pos)
     }
 }
 
@@ -61,6 +68,7 @@ mod tests {
         assert_eq!(input.any::<u32>(), 0xff);
         assert_eq!(input.any::<u32>(), 0);
         assert!(!input.any::<bool>());
+        assert_eq!((input.consumed(), input.remaining()), (1, 0));
     }
 
     #[test]

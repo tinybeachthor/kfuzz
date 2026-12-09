@@ -538,6 +538,7 @@ dependencies = [
  "kfuzz",
  "kfuzz-bench",
  "kfuzz-libafl",
+ "kfuzz-sym",
  "libfuzzer-sys",
 ]
 

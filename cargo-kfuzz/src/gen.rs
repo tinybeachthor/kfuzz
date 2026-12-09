@@ -47,7 +47,7 @@ pub const TOKIO_MARK: &str = "# kfuzz: async targets";
 
 /// `tokio`: some target is async, so kfuzz's `tokio` feature is on and Tokio is built
 /// with [`TOKIO_CFG`].
-pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, harnesses: &[String], tokio: bool) -> String {
+pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, sym_dep: &str, harnesses: &[String], tokio: bool) -> String {
     let flags = SANCOV.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
     let feature = |dep: &str| if tokio { format!("[\"{dep}\", \"kfuzz/tokio\"]") } else { format!("[\"{dep}\"]") };
     let (libfuzzer_feats, libafl_feats) = (feature("dep:libfuzzer-sys"), feature("dep:kfuzz-libafl"));
@@ -60,7 +60,8 @@ pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, harnesses: &[Str
          [package]\nname = \"{pkg}-fuzz\"\nversion = \"0.0.0\"\npublish = false\nedition = \"2021\"\n\n\
          [package.metadata]\ncargo-fuzz = true\n\n\
          [features]\ndefault = [\"libfuzzer\"]\nlibfuzzer = {libfuzzer_feats}\nlibafl = {libafl_feats}\nconcolic = {concolic_feats}\n\n\
-         [dependencies]\nlibfuzzer-sys = {{ version = \"0.4\", optional = true }}\n{libafl_dep}\n{pkg} = {{ path = \"..\" }}\n{kfuzz_dep}\n\n\
+         [dependencies]\nlibfuzzer-sys = {{ version = \"0.4\", optional = true }}\n{libafl_dep}\n{pkg} = {{ path = \"..\" }}\n{kfuzz_dep}\n\
+         # kfuzz's concolic runtime: `cargo kfuzz fuzz --concolic` and `explore` build it first\n{sym_dep}\n\n\
          [workspace]\nmembers = [\".\"]\n\n\
          # `cargo kfuzz fuzz --engine libafl` builds with this profile: instrumentation on\n\
          # the crates under test and the targets below, and not on the engine.\n\
@@ -220,7 +221,7 @@ mod tests {
 
     #[test]
     fn async_targets_turn_on_kfuzz_tokio_and_seed_the_scheduler() {
-        let async_toml = cargo_toml("my-crate", "kfuzz = { path = \"../../kfuzz\" }", "kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }", &["a".to_string()], true);
+        let async_toml = cargo_toml("my-crate", "kfuzz = { path = \"../../kfuzz\" }", "kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }", "kfuzz-sym = { path = \"../../kfuzz-sym\" }", &["a".to_string()], true);
         let v: toml::Table = async_toml.parse().expect("valid TOML");
         let feats = |k: &str| -> Vec<String> { v["features"][k].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect() };
         assert_eq!(feats("libafl"), ["dep:kfuzz-libafl", "kfuzz/tokio"]);
@@ -287,6 +288,7 @@ mod tests {
             "kfuzz-demo",
             "kfuzz = { path = \"../../kfuzz\" }",
             "kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }",
+            "kfuzz-sym = { path = \"../../kfuzz-sym\" }",
             &["check_a".to_string(), "check_b".to_string()],
             false,
         )
@@ -304,6 +306,7 @@ mod tests {
         assert_eq!(deps["libfuzzer-sys"]["optional"].as_bool(), Some(true));
         assert_eq!(deps["kfuzz-libafl"]["optional"].as_bool(), Some(true));
         assert!(deps.contains_key("kfuzz-demo") && deps.contains_key("kfuzz"));
+        assert!(deps["kfuzz-sym"].get("optional").is_none(), "the concolic build selects it with -p, whatever the features");
         assert_eq!(v["bin"].as_array().unwrap().len(), 2);
     }
 

@@ -8,9 +8,11 @@ logging, input-to-state replacement, a solver stage for arithmetic that plain
 mutation never guesses, and (opt-in, `--concolic`) concolic execution of the
 program's MIR with Z3.
 
-kfuzz used to start with a Kani proof pass (`triage`, `assist`). That has been
-removed: it is being replaced by concolic execution and a coverage-closure
-report (see Direction). Today kfuzz is a fuzzing tool; nothing it prints is a proof.
+`cargo kfuzz explore` runs fuzzing and both solvers in rounds until a round takes
+no new branch of the program's MIR, then reports every branch direction of the crate
+that no run took, each with a reason: never reached, not input-dependent,
+unsatisfiable on the paths asked, solver timeout. kfuzz used to start with a Kani
+proof pass; that has been removed. Nothing kfuzz prints is a proof.
 
 ```
  public functions (rustdoc JSON)  +  #[kfuzz::harness] (optional, for the rest)
@@ -22,6 +24,9 @@ report (see Direction). Today kfuzz is a fuzzing tool; nothing it prints is a pr
    --engine libfuzzer   cargo-fuzz, libFuzzer
    --engine libafl      kfuzz-libafl: cmplog + I2S + gradient stage
         --concolic      + a MIR-instrumented build of each target, traced and solved with Z3
+              │
+        cargo kfuzz explore ──▶ rounds of libafl + gradient + concolic until nothing new
+                                ──▶ minimized corpus, closure report (.kfuzz/explore/)
 ```
 
 ## Layout
@@ -34,7 +39,7 @@ report (see Direction). Today kfuzz is a fuzzing tool; nothing it prints is a pr
 | `kfuzz-sym/` | the concolic runtime: the hooks the instrumented MIR calls, and the trace format |
 | `kfuzz-mir/` | `kfuzz-rustc`, a rustc driver that instruments MIR (its own workspace: it needs a nightly with `rustc-dev`) |
 | `kfuzz-concolic/` | replays a trace into an expression DAG, builds path constraints, solves them with Z3 over SMT-LIB |
-| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz` |
+| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz`, `explore` |
 | `demo/` | three functions (one clean, two with bugs), plus the generated `fuzz/` |
 | `bench/` | harnesses for comparing engines, and `scripts/bench-engines.sh` |
 
@@ -60,6 +65,7 @@ cargo kfuzz init --no-auto                # only the #[kfuzz::harness] fns (no n
 cargo kfuzz fuzz --fuzz-time 300 -j 4     # fuzz every target, 4 at a time
 cargo kfuzz fuzz --engine libafl          # the LibAFL engine instead of libFuzzer
 cargo kfuzz fuzz --harness parse::header  # one target: its name, `module::name`, or the function's path
+cargo kfuzz explore --time 120            # rounds until nothing new, then the closure report
 ```
 
 On the demo, `check_header` (a bug behind a 32-bit magic value and a flag
@@ -273,6 +279,15 @@ tried, solved by method, handed off by reason). `-gradient=0` turns it off.
 Only integer compares exist (sancov traces no float compares), and the
 operand must depend on the input bytes (not on a hash of them).
 
+**Solvers wait for a plateau.** Both solver stages (gradient, concolic) stay off
+while havoc and input-to-state keep finding coverage, and switch on once nothing
+new has turned up for max(`-plateau_ms`, 20% of the run so far); `-plateau_ms`
+defaults to 1000, and `-plateau_ms=0` runs them from the start. What the solvers
+add themselves does not switch them off again; new coverage from havoc does. An
+entry skipped while they are off is taken later. A solver costs milliseconds per
+step where a havoc run costs microseconds, so this keeps them on the comparisons
+that mutation alone did not get past.
+
 **Concolic execution** (`fuzz --engine libafl --concolic`). The gradient stage
 probes the program from outside; this stage reads the path it took. Next to each
 fast binary, `cargo-kfuzz` builds a second one of the same target with
@@ -285,7 +300,7 @@ inventory (`fuzz/target/concolic/inventory/`): every decision with its function
 and source span. Running the second binary on one input writes a trace.
 
 `ConcolicStage` (after the gradient stage) takes each corpus entry once (at most
-30 s per entry). It runs the concolic binary on it, replays the trace with a
+30 s per entry) once the solvers are on. It runs the concolic binary on it, replays the trace with a
 shadow memory (each byte: an expression over the input bytes, or nothing), and
 collects the decisions that depend on the input. For each direction no run has
 taken yet (deepest first, at most two per site and 32 per entry; a direction is
@@ -323,7 +338,10 @@ Requirements: a nightly with the `rustc-dev` component
 and must be rebuilt, and maybe fixed, when the nightly moves), and `z3` on the
 `PATH` (`KFUZZ_Z3` to use another). `KFUZZ_MIR_DIR` points `cargo-kfuzz` at
 the `kfuzz-mir` sources when it is not run from this repository. The crate under
-test must build with that nightly. Debugging aids: `kfuzz-concolic TRACE
+test must build with that nightly. It does not have to use `kfuzz`: the hooks are
+in `kfuzz-sym`, which the generated fuzz crate depends on and `kfuzz-rustc` makes
+every instrumented crate load (a `fuzz/` generated before that needs `cargo kfuzz
+init` again). Debugging aids: `kfuzz-concolic TRACE
 --inventory DIR --input FILE --verbose` replays one trace and prints each
 question and answer, `KFUZZ_SMT_LOG=FILE` records every SMT-LIB exchange with Z3,
 and `cargo run -p kfuzz-sym --example dump TRACE` prints a trace's events.
@@ -331,21 +349,29 @@ and `cargo run -p kfuzz-sym --example dump TRACE` prints a trace's events.
 **Benchmark** (`scripts/bench-engines.sh`, harnesses in `bench/`; empty corpus,
 20 s budget, 3 seeds, macOS arm64; each cell is seeds that found the bug /
 median seconds; "LibAFL" is cmplog + input-to-state + havoc, with each solver
-stage added in the columns to its right):
+stage added in the columns to its right; the three solver columns are with the
+plateau gate, at its default of 1 s):
 
 | harness | what guards the bug | libFuzzer (value profile) | LibAFL | + gradient | + concolic | + both |
 |---|---|---|---|---|---|---|
-| `check_affine` | `13*x + 7 == K` | 0/3 | 0/3 | **3/3**, 0.0 s | **3/3**, 0.0 s | 3/3, 0.0 s |
-| `check_scaled` | `len*12 + off == 5000` | 3/3, 0.4 s | 3/3, 0.8 s | 3/3, 0.0 s | 3/3, 0.1 s | 3/3, 0.1 s |
+| `check_affine` | `13*x + 7 == K` | 0/3 | 0/3 | **3/3**, 1.0 s | **3/3**, 1.0 s | 3/3, 1.0 s |
+| `check_scaled` | `len*12 + off == 5000` | 3/3, 0.4 s | 3/3, 0.8 s | 3/3, 0.8 s | 3/3, 0.8 s | 3/3, 0.8 s |
 | `check_assembled` | bytes assembled, xor, `== K` | 3/3, 0.2 s | 3/3, 0.0 s | 3/3, 0.0 s | 3/3, 0.0 s | 3/3, 0.0 s |
 | `check_xored` | rotate, xor, `== K` | 3/3, 0.7 s | 3/3, 0.0 s | 3/3, 0.0 s | 3/3, 0.0 s | 3/3, 0.0 s |
 | `check_checksum` | CRC32, a branch per bit, `== K` | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 |
-| `check_checksum_masked` | the same CRC32 without branches | 0/3 | 0/3 | 0/3 | **3/3**, 0.1 s | 3/3, 0.1 s |
-| `check_product` | `a * b == K` (two fields) | 0/3 | 0/3 | 0/3 | **3/3**, 0.1 s | 3/3, 0.1 s |
-| `check_float` | `x*3.0 - 1.5 == 4.5` on `f64` | 3/3, 0.5 s | 3/3, 1.9 s | 3/3, 1.9 s | 3/3, 1.1 s | 3/3, 1.1 s |
-| `check_nested` | three conditions, each on a transformed field | 1/3, 11.1 s | 0/3 | **3/3**, 0.1 s | **3/3**, 0.1 s | 3/3, 0.2 s |
+| `check_checksum_masked` | the same CRC32 without branches | 0/3 | 0/3 | 0/3 | **3/3**, 1.1 s | 3/3, 1.1 s |
+| `check_product` | `a * b == K` (two fields) | 0/3 | 0/3 | 0/3 | **3/3**, 1.1 s | 3/3, 1.1 s |
+| `check_float` | `x*3.0 - 1.5 == 4.5` on `f64` | 3/3, 0.5 s | 3/3, 1.9 s | 3/3, 2.0 s | 3/3, 2.1 s | 3/3, 2.0 s |
+| `check_nested` | three conditions, each on a transformed field | 1/3, 11.1 s | 0/3 | **2/3**, 1.1 s | **3/3**, 1.1 s | 3/3, 1.1 s |
 
-Read this carefully. Three harnesses separate the stages. The gradient stage
+Read this carefully. The solver columns include the plateau gate's second: the
+solvers start only after a second without new coverage, so a bug only a solver
+finds takes about a second (without the gate, `-plateau_ms=0`, the same cells were
+0.0 to 0.2 s). The gate also cost the gradient stage on its own one seed of
+`check_nested`. On 8 seeds it found the bug in 5 with the gate and 7 without:
+the stage tries each corpus entry once, and with the gate it starts from a corpus
+that havoc has grown, on which it more often gives up. With the concolic stage
+present, every seed found it. Three harnesses separate the stages. The gradient stage
 solves the arithmetic it was designed for (`check_affine`, `check_nested`).
 Concolic execution solves those too, and two that nothing else does: a product of
 two input fields, where moving one field alone tells descent nothing, and a
@@ -364,6 +390,70 @@ libFuzzer on trivial targets, and a concolic run (a second, instrumented binary
 per corpus entry, plus Z3) costs milliseconds where a fuzzing run costs
 microseconds.
 
+**Exploration** (`cargo kfuzz explore`). `fuzz` runs for a fixed time and says
+nothing about what it did not reach. `explore` runs until a round finds nothing
+new, then reports what is left. It needs what `--concolic` needs (nightly with
+`rustc-dev`, `z3`) and uses the LibAFL engine. Per harness (several at once, `-j`):
+
+1. **Trace the corpus.** Every entry of `fuzz/corpus/<h>/` runs on the concolic
+   build, and its trace is replayed: the branch directions it takes (`switchInt`
+   values, both sides of each `assert`) are the coverage everything else is
+   measured in. This is MIR coverage of the crate under test, not LLVM edges:
+   LLVM often turns a small MIR branch into branch-free code that a fuzzer's edge
+   map cannot see.
+2. **Rounds.** A round is one engine run with both solver stages and
+   `-fixpoint=1`: the engine stops on its own once the solvers are on, every
+   corpus entry has been through each of them, and nothing has been added for
+   the plateau window. Then the corpus is traced again. A round that takes no
+   direction the earlier ones had not ends the loop (**fixpoint**); otherwise the
+   next round starts, until `--time` (per harness) runs out (**budget**). The
+   concolic stage keeps what it learned in `.kfuzz/explore/<h>/concolic.tsv`
+   (directions taken, Z3's answers per direction), so a later round does not ask
+   again what an earlier one gave up on. A solved input that takes a new MIR
+   direction is kept in the corpus even when the fast binary saw no new edge.
+3. **A crash** stops that harness (fix it, then explore again); its coverage is
+   taken from the corpus and the crash inputs.
+4. **Minimization.** The corpus is cut down to the inputs that keep its MIR
+   coverage (greedy set cover; on a tie the shorter input wins), and the others
+   are deleted; `--keep-corpus` leaves it alone.
+5. **The closure report.** Every branch direction of every function of the crate
+   under test (harness glue left out) is either taken by some run or listed with
+   its source line and a reason:
+
+| reason | meaning |
+|---|---|
+| `function-never-reached` | no run called the function (in the summary, such functions are counted, not listed) |
+| `never-reached` | the function ran, but no run got as far as this decision |
+| `not-input-dependent` | every run that reached it computed the condition from constants or counters, not the input |
+| `unsat` | Z3 found no input for it on the N paths asked: likely infeasible, **not proved** (only those paths) |
+| `solver-timeout` | Z3 ran out of time on it |
+| `solved-not-taken` | Z3 gave an input, but running it did not take the direction (something the replay does not model) |
+| `model-rejected` | Z3's model failed kfuzz's own check of the expression: a kfuzz bug, please report |
+| `not-asked` | input-dependent, but no question was asked (the run stopped first, or a per-input limit) |
+
+`assert`s (overflow, bounds, division by zero, contracts) are counted apart as
+checks: reached or not, and whether the failing side was found unsatisfiable. The
+terminal shows a summary per function; `.kfuzz/explore/report.json` has all of it,
+and `.kfuzz/explore/<h>.json` has each harness's part. On the demo:
+
+```
+[3/3] check_midpoint: fixpoint after 2 round(s) (3s)
+  round 1: 9 input(s), 3 branch and check direction(s) taken, 3 new; the engine reached its fixpoint
+  round 2: 10 input(s), 3 branch and check direction(s) taken, 0 new; the engine reached its fixpoint
+  corpus: 1 input(s) kept of 10 (the same MIR branch coverage)
+closure of kfuzz_demo: 18 of 20 branch directions taken (90%) in 5 of 5 functions with branches or checks; 7 of 7 checks reached, 2 with no failing input found on any path asked
+  midpoint::{closure#0} (src/lib.rs): 1/2 taken
+    src/lib.rs:6:37 false: unsat on 3 path(s): likely infeasible (not proved)
+  rle_decoded_len (src/lib.rs): 5/6 taken
+    src/lib.rs:43:16 true: the condition did not depend on the input on any run that reached it
+```
+
+(`check_header` and `check_rle` crash first, and their coverage counts.) The
+`rle_decoded_len` line is the loop counter of the planted off-by-one, which no
+input changes directly. Exit status: `0` when every harness ended at a fixpoint or
+its budget, `2` on a crash, `1` when a harness could not run. Engine options for
+the same loop by hand: `-plateau_ms=N`, `-fixpoint=1`, `-concolic_state=FILE`.
+
 **Default engine stays `libfuzzer`, and `--concolic` stays opt-in.** It needs a
 nightly with `rustc-dev` and `z3`, builds every target twice, and has been run
 only on macOS and on small harnesses. Use `--engine libafl` when the bug is
@@ -378,9 +468,9 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 37 unit tests and 28 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Not tried on a real crate. |
-| `kfuzz-libafl` | 41 unit tests (command line, file naming and corpus writing, compare narrowing, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the clean harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort). |
-| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 9 unit tests of the runtime (trace format, recording) and 37 of the replay and solver (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a real or large crate, long runs. |
+| `cargo-kfuzz` | 41 unit tests and 29 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`; and 1 for `explore` on a fixture crate that does not use kfuzz, through the real driver and z3: a fixpoint, the two open directions with their reasons, a minimized corpus, and a second run that ends after one round). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo; `explore` on the demo and `bench/` (every planted bug found; the open directions are the ones described under Exploration). Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Not tried on a real crate. |
+| `kfuzz-libafl` | 45 unit tests (command line, file naming and corpus writing, compare narrowing, the plateau gate and fixpoint, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the clean harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort). |
+| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 9 unit tests of the runtime (trace format, recording) and 47 of the replay, solver and closure report (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash; the concolic memory file, coverage and minimization, the reasons and the report's text). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a real or large crate, long runs. |
 | `kfuzz` runtime | 6 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else), and for async 10 tests of `rt::block_on` (virtual time, task order, a hang after one virtual hour, a lost wakeup, seeded `select!` replay) and 5 of the generated async contracts and harnesses. |
 | `kfuzz-macros` | 26 unit tests check the expansion (generated items, parameter order, the derive for structs, enums and generics, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated code under `deny(warnings)`. |
 | not verified | Linux (only macOS was tried; the concolic build too); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); many harnesses at scale; a large codebase. |
@@ -388,8 +478,10 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 ## Known limitations
 
 - **Not a proof.** A clean run means the fuzzer found nothing in the time it
-  had. There is no coverage report yet, so kfuzz cannot say what it did not reach,
-  and auto-harnesses of functions with preconditions the types do not express
+  had. `explore`'s closure report says what no run reached and why, but `unsat`
+  covers only the paths that were asked about, a fixpoint is "this search found
+  nothing more", and directions inside `std` or dependencies are not counted at
+  all. Auto-harnesses of functions with preconditions the types do not express
   (an index that must be in range, a state that must have been set up) will
   report panics that are the caller's fault: list those under `expect_panic` or
   `skip` in `kfuzz.toml`, or write a harness.
@@ -435,6 +527,13 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   lead to the target value; the same CRC without branches (`check_checksum_masked`)
   is one formula that Z3 inverts. Models are checked against kfuzz's own evaluator,
   not proved: a wrong model only costs a wasted run. Only macOS (arm64) has run it.
+- **Exploration** counts the branch directions of the crate under test's own
+  functions, at the call site for what the MIR inliner copied in from `std` (so
+  one source line can hold several decisions, e.g. a `for` loop's range checks).
+  The concolic stage keys its questions by decision site, not by calling
+  context, and gives up on a direction after three questions over all rounds. A
+  round's coverage comes from tracing every corpus entry on the concolic build,
+  which costs one instrumented run per entry per round.
 - **Process handling** is Unix-only. Each fuzzer runs in its own process group,
   which is killed (SIGTERM, then SIGKILL after 10 s) when `cargo-kfuzz` receives
   SIGINT/SIGTERM/SIGHUP or the safety timeout expires.
@@ -444,8 +543,7 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 Planned, in order, one phase at a time: ~~auto-generated harnesses for public
 functions and richer input types (`Vec`, `String`, derive)~~ (done); ~~Tokio async
 harnesses on a deterministic runtime~~ (done); ~~MIR-level concolic execution~~
-(done, opt-in with `--concolic`; see Engines); next, an exploration loop that
-repeats fuzz, gradient and concolic rounds (the solver stages switched on when
-coverage plateaus) and reports MIR branch coverage from the branch inventory, with
-a reason for each branch it did not reach; then a CI mode that replays a committed
-corpus against output snapshots and explores only the functions a change touched.
+(done, opt-in with `--concolic`; see Engines); ~~an exploration loop with a
+closure report~~ (done, `cargo kfuzz explore`); next, a CI mode that replays a
+committed corpus against output snapshots and explores only the functions a change
+touched; then scheduling directed at the functions with unreached branches.

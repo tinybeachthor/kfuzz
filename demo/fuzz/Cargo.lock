@@ -545,6 +545,7 @@ dependencies = [
  "kfuzz",
  "kfuzz-demo",
  "kfuzz-libafl",
+ "kfuzz-sym",
  "libfuzzer-sys",
 ]
 

@@ -25,7 +25,7 @@ use rustc_index::{IndexSlice, IndexVec};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, FloatTy, GenericArg, Ty, TyCtxt, TyKind};
-use rustc_span::Spanned;
+use rustc_span::{Span, Spanned};
 
 /// The hook functions of `kfuzz_sym`, found by name in the crate's root module.
 struct Hooks {
@@ -112,6 +112,7 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
             fn_hash: fn_id(tcx, def_id.to_def_id()),
             fn_name: tcx.def_path_str(def_id.to_def_id()),
             arg_count: body.arg_count,
+            scopes: body.source_scopes.clone(),
         };
         b.run();
         (b.blocks, b.decls)
@@ -214,6 +215,8 @@ struct Builder<'a, 'tcx> {
     fn_hash: u64,
     fn_name: String,
     arg_count: usize,
+    /// The body's source scopes: where inlined code was called from.
+    scopes: IndexVec<SourceScope, SourceScopeData<'tcx>>,
 }
 
 impl<'a, 'tcx> Builder<'a, 'tcx> {
@@ -512,9 +515,28 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         }
     }
 
+    /// The function and the source span of the current statement. Code the MIR inliner
+    /// copied in (from `core`, say) is placed at the outermost call site in this crate:
+    /// that is the line a reader can do something about.
     fn describe(&self) -> String {
         let sm = self.tcx.sess.source_map();
-        format!("{}\t{}", self.fn_name, sm.span_to_diagnostic_string(self.si.span))
+        format!("{}\t{}", self.fn_name, sm.span_to_diagnostic_string(self.call_site()))
+    }
+
+    /// The current statement's span, or, in inlined code, the span of the outermost call
+    /// that brought it in (the inliner keeps the callee's spans and records each call site
+    /// on the root scope of the code it inlined).
+    fn call_site(&self) -> Span {
+        let mut span = self.si.span;
+        let mut scope = Some(self.si.scope);
+        while let Some(sc) = scope {
+            let Some(data) = self.scopes.get(sc) else { break };
+            if let Some((_, call)) = data.inlined {
+                span = call;
+            }
+            scope = data.parent_scope;
+        }
+        span.source_callsite()
     }
 
     /// What a call to a `core` function does, when it is one of the few whose meaning the
@@ -594,7 +616,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         let otherwise = &self.blocks[targets.otherwise()];
                         let live = !(otherwise.statements.is_empty() && matches!(otherwise.terminator.as_ref().map(|t| &t.kind), Some(TerminatorKind::Unreachable)));
                         let values: Vec<String> = targets.iter().map(|(v, _)| v.to_string()).collect();
-                        inventory(self.tcx, format!("{loc:x}\tS\t{}\t{}\t{}", self.describe(), values.join(","), u8::from(live)));
+                        inventory(self.tcx, format!("{loc:x}\tS\t{}\t{}\t{}\t{code}", self.describe(), values.join(","), u8::from(live)));
                         let (l, c) = (self.c_u64(loc), self.c_u32(u32::from(code)));
                         self.call(self.h.branch, &[t], vec![l, c, a]);
                     }

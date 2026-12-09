@@ -65,6 +65,8 @@ pub struct Flip {
     pub optimistic: bool,
     /// What Z3 said to the question with the path (`Unknown`: timeout).
     pub with_path: Verdict,
+    /// What it said to the question without the path, when that was asked.
+    pub without_path: Option<Verdict>,
     /// A model that did not satisfy its own condition was thrown away.
     pub bad_model: bool,
 }
@@ -133,7 +135,7 @@ impl<'a> Solver<'a> {
     pub fn flip(&mut self, q: Query, base: &[u8]) -> io::Result<Flip> {
         let c = &self.an.constraints[q.k];
         let alt = c.alts[q.alt];
-        let mut flip = Flip { query: q, loc: c.loc, dir: alt.dir, what: c.what, input: None, optimistic: false, with_path: Verdict::Unknown, bad_model: false };
+        let mut flip = Flip { query: q, loc: c.loc, dir: alt.dir, what: c.what, input: None, optimistic: false, with_path: Verdict::Unknown, without_path: None, bad_model: false };
         let goal_vars = self.an.arena.vars(alt.cond);
         let (path, vars) = self.relevant(q.k, &goal_vars);
         let (v, model) = self.ask(&path, alt.cond, &vars)?;
@@ -141,6 +143,7 @@ impl<'a> Solver<'a> {
         let mut found = (v == Verdict::Sat).then_some((vars, model));
         if found.is_none() {
             let (v2, model2) = self.ask(&[], alt.cond, &goal_vars)?;
+            flip.without_path = Some(v2);
             if v2 == Verdict::Sat {
                 flip.optimistic = true;
                 found = Some((goal_vars, model2));

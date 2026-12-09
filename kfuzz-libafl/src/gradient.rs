@@ -159,6 +159,9 @@ where
         }
         let res = self.fuzzer.evaluate_input(self.state, self.executor, self.mgr, &BytesInput::new(input.to_vec()));
         unsafe { CMPLOG_ENABLED = 0 };
+        if matches!(res, Ok((ExecuteInputResult::Corpus, _))) {
+            crate::plateau::solver_added();
+        }
         match res {
             Ok((kind, _)) => Exec {
                 cmps: read_cmps(),
@@ -214,13 +217,15 @@ where
     S: HasCorpus<BytesInput> + HasCurrentTestcase<BytesInput> + libafl::corpus::HasCurrentCorpusId + HasMetadata,
 {
     fn perform(&mut self, fuzzer: &mut Z, executor: &mut E, state: &mut S, mgr: &mut EM) -> Result<(), Error> {
-        if !self.enabled {
+        // off until havoc stalls; the entry stays to be done when the stage comes on
+        if !self.enabled || !crate::plateau::solvers_on() || crate::plateau::deadline_passed() {
             return Ok(());
         }
         let Some(id) = state.current_corpus_id()? else { return Ok(()) };
         if !self.done.insert(id) {
             return Ok(());
         }
+        crate::plateau::set_done(crate::plateau::Solver::Gradient, self.done.len());
         let bytes = state.current_input_cloned()?.target_bytes().to_vec();
 
         let mut probe = LiveProbe { fuzzer, executor, state, mgr, error: None };

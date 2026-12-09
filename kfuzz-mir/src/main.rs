@@ -97,11 +97,23 @@ fn main() -> std::process::ExitCode {
     // What the instrumented crates see of `core` is what the MIR inliner pulled into them
     // (`wrapping_mul`, `from_le_bytes`, iterator `next`...); a call it left alone is opaque
     // to the analysis. So these crates inline much more than rustc's default would.
-    let compiling = args.iter().position(|a| a == "--crate-name").and_then(|i| args.get(i + 1));
-    if compiling.is_some_and(|c| instrumented(&c.replace('-', "_"))) {
+    let compiling: Option<String> = args.iter().position(|a| a == "--crate-name").and_then(|i| args.get(i + 1)).map(|c| c.replace('-', "_"));
+    if compiling.as_deref().is_some_and(instrumented) {
         let threshold = std::env::var("KFUZZ_INLINE_THRESHOLD").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(DEFAULT_INLINE_THRESHOLD);
         args.push(format!("-Zinline-mir-threshold={threshold}"));
         args.push(format!("-Zinline-mir-hint-threshold={}", threshold.saturating_mul(2)));
+        // The hooks live in `kfuzz_sym`, which these crates reach through `kfuzz` only if
+        // they use it: a crate fuzzed through auto-harnesses may not even depend on it.
+        // `force:` loads the crate whether the code names it or not (cargo-kfuzz built it
+        // first, and says where).
+        if let Ok(rlib) = std::env::var("KFUZZ_SYM_RLIB") {
+            let named = args.iter().any(|a| a.starts_with("kfuzz_sym=") || a.contains(":kfuzz_sym="));
+            if !named && compiling.as_deref() != Some("kfuzz_sym") {
+                args.push("-Zunstable-options".into());
+                args.push("--extern".into());
+                args.push(format!("force:kfuzz_sym={rlib}"));
+            }
+        }
     }
     rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut Callbacks))
 }

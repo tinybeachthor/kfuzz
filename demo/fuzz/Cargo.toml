@@ -20,6 +20,8 @@ libfuzzer-sys = { version = "0.4", optional = true }
 kfuzz-libafl = { path = "../../kfuzz-libafl", optional = true }
 kfuzz-demo = { path = ".." }
 kfuzz = { path = "../../kfuzz" }
+# kfuzz's concolic runtime: `cargo kfuzz fuzz --concolic` and `explore` build it first
+kfuzz-sym = { path = "../../kfuzz-sym" }
 
 [workspace]
 members = ["."]

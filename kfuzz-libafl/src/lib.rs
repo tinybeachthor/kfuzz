@@ -18,6 +18,7 @@ mod engine;
 pub mod files;
 pub mod gradient;
 pub mod narrow;
+pub mod plateau;
 pub mod solve;
 
 pub use engine::main;
