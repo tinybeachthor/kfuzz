@@ -1,0 +1,7 @@
+# kfuzz-rustc links against rustc's own crates, whose API changes with every nightly.
+# It is written against the nightly of 2026-11-19 (1.102.0-nightly, 6905905bb); on a
+# newer one expect small compile errors to fix. The crate under test must build with
+# the same toolchain for the concolic build.
+[toolchain]
+channel = "nightly"
+components = ["rustc-dev", "llvm-tools", "rust-src"]

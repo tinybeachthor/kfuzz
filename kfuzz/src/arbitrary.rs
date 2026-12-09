@@ -51,7 +51,17 @@ impl Arbitrary for () {
 
 impl<T: Arbitrary, const N: usize> Arbitrary for [T; N] {
     fn arbitrary(input: &mut Input<'_>) -> Self {
-        core::array::from_fn(|_| T::arbitrary(input))
+        // Filled in place, in this crate's own code (not `core::array::from_fn`): the
+        // concolic build instruments this crate, so it sees every element move into the
+        // array, and a value that came from the input keeps being tracked.
+        let mut out = core::mem::MaybeUninit::<[T; N]>::uninit();
+        let base = out.as_mut_ptr().cast::<T>();
+        for i in 0..N {
+            // SAFETY: `i < N`, so the write is inside the array, and the loop fills every slot.
+            unsafe { base.add(i).write(T::arbitrary(input)) };
+        }
+        // SAFETY: all `N` elements were written above.
+        unsafe { out.assume_init() }
     }
 }
 
@@ -70,13 +80,25 @@ pub const MAX_LEN: usize = 64;
 
 /// Reads a length byte, capped at [`MAX_LEN`].
 pub fn length(input: &mut Input<'_>) -> usize {
-    usize::from(input.bytes::<1>()[0]).min(MAX_LEN)
+    let n = usize::from(input.bytes::<1>()[0]);
+    // a comparison, not `Ord::min` (a call into `core`, opaque to the concolic build)
+    if n > MAX_LEN {
+        MAX_LEN
+    } else {
+        n
+    }
 }
 
 impl<T: Arbitrary> Arbitrary for Vec<T> {
     fn arbitrary(input: &mut Input<'_>) -> Self {
         let n = length(input);
-        (0..n).map(|_| T::arbitrary(input)).collect()
+        // pushed one at a time here rather than `collect`ed inside `alloc`, so that the
+        // concolic build (which instruments this crate) sees each element arrive
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(T::arbitrary(input));
+        }
+        v
     }
 }
 
@@ -94,9 +116,10 @@ impl<T: Arbitrary> Arbitrary for Box<T> {
 
 impl Arbitrary for String {
     fn arbitrary(input: &mut Input<'_>) -> Self {
-        let n = length(input);
-        let bytes: Vec<u8> = (0..n).map(|_| u8::arbitrary(input)).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        let bytes = Vec::<u8>::arbitrary(input);
+        // valid UTF-8 keeps its buffer (and so, in the concolic build, its symbolic bytes);
+        // anything else is repaired as before
+        String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 

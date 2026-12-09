@@ -37,6 +37,10 @@ options:
   --engine NAME         fuzz with `libfuzzer` (default, through cargo-fuzz) or `libafl`
                         (kfuzz-libafl: comparison-aware, much faster per input; built
                         with cargo using the toolchain of --fuzz-cmd, +nightly by default)
+  --concolic            with --engine libafl: also build each target through `kfuzz-rustc`
+                        (a rustc driver that instruments the MIR; needs a nightly with
+                        the rustc-dev component and `z3` on the PATH) and let the fuzzer
+                        solve for inputs that flip the branches a traced run took
 
 exit status: 0 success. 1 an error, an interrupt, or a fuzz command that
 could not run. 2 a crash was found.";
@@ -49,6 +53,7 @@ struct Opts {
     fuzz_cmd: Vec<String>,
     engine: Engine,
     auto: bool,
+    concolic: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +75,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         fuzz_cmd: split("cargo +nightly fuzz"),
         engine: Engine::Libfuzzer,
         auto: true,
+        concolic: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -89,6 +95,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 return Err(format!("{a} belonged to the Kani pipeline, which has been removed"));
             }
             "--no-auto" => o.auto = false,
+            "--concolic" => o.concolic = true,
             "--fuzz-cmd" => o.fuzz_cmd = split(&val(a)?),
             "--engine" => {
                 o.engine = match val(a)?.as_str() {
@@ -314,10 +321,16 @@ fn fuzz(o: &Opts) -> Result<i32, String> {
     if o.fuzz_cmd.is_empty() {
         return Err("--fuzz-cmd is empty".into());
     }
+    if o.concolic && o.engine != Engine::Libafl {
+        return Err("--concolic needs --engine libafl: the concolic stage is part of that engine".into());
+    }
     let jobs: Vec<FuzzJob> = selected(o)?.into_iter().map(|name| FuzzJob { name }).collect();
 
     if o.engine == Engine::Libafl && !jobs.is_empty() {
         build_libafl(o, &jobs)?;
+        if o.concolic {
+            build_concolic(o, &jobs)?;
+        }
     }
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = o.jobs.unwrap_or(cpus).clamp(1, jobs.len().max(1));
@@ -481,6 +494,9 @@ fn fuzz_command(o: &Opts, job: &FuzzJob) -> Result<(Command, u64), String> {
             let artifacts = root.join("fuzz").join("artifacts").join(&job.name);
             fs::create_dir_all(&artifacts).map_err(|e| format!("create {}: {e}", artifacts.display()))?;
             let mut cmd = Command::new(libafl_bin(&root, &job.name));
+            if o.concolic {
+                cmd.arg("-concolic=1").env("KFUZZ_CONCOLIC_BIN", concolic_bin(&root, &job.name)).env("KFUZZ_INVENTORY_DIR", inventory_dir(&root));
+            }
             cmd.arg(format!("-max_total_time={}", o.fuzz_time))
                 .arg(format!("-artifact_prefix={}/", artifacts.display()))
                 .arg(root.join("fuzz").join("corpus").join(&job.name))
@@ -502,6 +518,118 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 /// Where `build_libafl` puts the binary of a harness.
 fn libafl_bin(root: &Path, harness: &str) -> PathBuf {
     root.join("fuzz").join("target").join(gen::LIBAFL_PROFILE).join(harness)
+}
+
+/// Where the concolic targets are built: its own target directory, since they are
+/// compiled by another compiler (`kfuzz-rustc`) and cargo does not track that.
+fn concolic_dir(root: &Path) -> PathBuf {
+    root.join("fuzz").join("target").join("concolic")
+}
+
+/// Where `build_concolic` puts the binary of a harness.
+fn concolic_bin(root: &Path, harness: &str) -> PathBuf {
+    concolic_dir(root).join(gen::CONCOLIC_PROFILE).join(harness)
+}
+
+/// Where `kfuzz-rustc` writes the branch inventories of the crates it instruments.
+fn inventory_dir(root: &Path) -> PathBuf {
+    concolic_dir(root).join("inventory")
+}
+
+/// The source of `kfuzz-rustc`: next to this tool's own in a checkout, or `KFUZZ_MIR_DIR`.
+fn mir_dir() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("KFUZZ_MIR_DIR").map_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../kfuzz-mir")), PathBuf::from);
+    if dir.join("Cargo.toml").is_file() {
+        Ok(dir)
+    } else {
+        Err(format!("the source of kfuzz-rustc is not at {} (set KFUZZ_MIR_DIR to the kfuzz-mir directory of a kfuzz checkout)", dir.display()))
+    }
+}
+
+fn run_cargo(mut cmd: Command, what: &str, log: &Path) -> Result<(), String> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = proc::run(cmd, Duration::from_secs(BUILD_SLACK), Duration::from_secs(10)).map_err(|e| match e {
+        proc::RunError::Spawn(e) => format!("could not run cargo: {e}"),
+        proc::RunError::Interrupted => e.to_string(),
+    })?;
+    if let Some(dir) = log.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(log, &out.output).map_err(|e| format!("write {}: {e}", log.display()))?;
+    if out.success {
+        return Ok(());
+    }
+    let tail: Vec<&str> = out.output.lines().rev().take(15).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    Err(format!("{what} failed{}:\n{}\n(full log: {})", if out.timed_out { " (timed out)" } else { "" }, tail.join("\n"), log.display()))
+}
+
+/// Builds `kfuzz-rustc` and returns its path. It links rustc's own libraries, so it needs
+/// a nightly with the `rustc-dev` component, and it is rebuilt only when its source changes.
+fn build_driver(o: &Opts) -> Result<PathBuf, String> {
+    let dir = mir_dir()?;
+    let mut cmd = Command::new("cargo");
+    cmd.arg(toolchain(o)).args(["build", "--release", "--manifest-path"]).arg(dir.join("Cargo.toml"));
+    println!("building kfuzz-rustc (log: {}/logs/build-driver.log)", state_dir(o).display());
+    run_cargo(cmd, "building kfuzz-rustc (it needs a nightly toolchain with the rustc-dev component: `rustup component add rustc-dev --toolchain nightly`)", &state_dir(o).join("logs").join("build-driver.log"))?;
+    let bin = dir.join("target").join("release").join("kfuzz-rustc");
+    if bin.is_file() {
+        Ok(bin)
+    } else {
+        Err(format!("kfuzz-rustc was built but {} does not exist", bin.display()))
+    }
+}
+
+/// Builds the concolic binaries of all `jobs` with `kfuzz-rustc` as the compiler wrapper.
+/// Only the crate under test, `kfuzz` and the generated targets are instrumented.
+fn build_concolic(o: &Opts, jobs: &[FuzzJob]) -> Result<(), String> {
+    let root = absolute(&o.root)?;
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| format!("read {}: {e}", root.join("Cargo.toml").display()))?;
+    let krate = util::package_name(&manifest).ok_or("no [package] name in Cargo.toml")?.replace('-', "_");
+    let driver = build_driver(o)?;
+    // cargo notices neither that the compiler wrapper changed nor that the environment it
+    // reads did, so a build made by another `kfuzz-rustc`, or for another set of crates, is
+    // thrown away
+    let instrument = instrument_list(&krate, jobs);
+    let stamp = format!("{}|{instrument}|{}", driver_stamp(&driver), std::env::var("KFUZZ_INLINE_THRESHOLD").unwrap_or_default());
+    let stamp_file = concolic_dir(&root).join("driver.stamp");
+    if fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
+        let _ = fs::remove_dir_all(concolic_dir(&root));
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.arg(toolchain(o))
+        .args(["build", "--profile", gen::CONCOLIC_PROFILE, "-Zprofile-rustflags", "--no-default-features", "--features", "concolic"])
+        .arg("--target-dir")
+        .arg(concolic_dir(&root))
+        .current_dir(root.join("fuzz"))
+        .env("RUSTC_WRAPPER", &driver)
+        .env("KFUZZ_INSTRUMENT", &instrument)
+        .env("KFUZZ_INVENTORY_DIR", inventory_dir(&root))
+        .env("CARGO_INCREMENTAL", "0");
+    for j in jobs {
+        cmd.args(["--bin", &j.name]);
+    }
+    println!("building {} concolic target(s) (log: {}/logs/build-concolic.log)", jobs.len(), state_dir(o).display());
+    run_cargo(cmd, "building the concolic targets (was fuzz/ generated by this version? run `cargo kfuzz init` again; the crate under test must build with the nightly of kfuzz-rustc)", &state_dir(o).join("logs").join("build-concolic.log"))?;
+    fs::create_dir_all(concolic_dir(&root)).map_err(|e| e.to_string())?;
+    fs::write(&stamp_file, stamp).map_err(|e| format!("write {}: {e}", stamp_file.display()))
+}
+
+/// The crates `kfuzz-rustc` instruments: the crate under test, `kfuzz`, and each generated
+/// target (a binary crate named after its harness, whose `run` decodes the input and calls
+/// the function under test: if it were not instrumented, the values would lose their
+/// symbolic state at the first call).
+fn instrument_list(krate: &str, jobs: &[FuzzJob]) -> String {
+    let mut names = vec![krate.to_string(), "kfuzz".to_string()];
+    names.extend(jobs.iter().map(|j| j.name.replace('-', "_")));
+    names.join(",")
+}
+
+/// Identifies one build of the driver: its size and last write.
+fn driver_stamp(driver: &Path) -> String {
+    let m = fs::metadata(driver).ok();
+    let modified = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    format!("{}:{modified}", m.map_or(0, |m| m.len()))
 }
 
 /// The toolchain selector of `--fuzz-cmd` (`+nightly` by default): instrumentation
@@ -542,4 +670,30 @@ fn build_libafl(o: &Opts, jobs: &[FuzzJob]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_generated_targets_are_instrumented_with_the_crate_and_kfuzz() {
+        let jobs: Vec<FuzzJob> = ["auto_f", "check-g"].iter().map(|n| FuzzJob { name: n.to_string() }).collect();
+        assert_eq!(instrument_list("my_crate", &jobs), "my_crate,kfuzz,auto_f,check_g");
+        assert_eq!(instrument_list("my_crate", &[]), "my_crate,kfuzz");
+    }
+
+    #[test]
+    fn a_rebuilt_driver_has_another_stamp() {
+        let dir = std::env::temp_dir().join(format!("kfuzz-stamp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let driver = dir.join("kfuzz-rustc");
+        fs::write(&driver, b"one").unwrap();
+        let first = driver_stamp(&driver);
+        assert_eq!(first, driver_stamp(&driver), "stable while the file is untouched");
+        fs::write(&driver, b"another build").unwrap();
+        assert_ne!(first, driver_stamp(&driver));
+        assert_eq!(driver_stamp(&dir.join("missing")), "0:0");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

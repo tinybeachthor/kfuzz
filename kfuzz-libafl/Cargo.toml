@@ -9,3 +9,5 @@ libafl = { version = "0.16.1", default-features = false, features = ["std", "ser
 libafl_bolts = { version = "0.16.1", default-features = false, features = ["std", "serdeany_autoreg"] }
 libafl_targets = { version = "0.16.1", default-features = false, features = ["std", "sancov_8bit", "sancov_pcguard_edges", "cmplog", "sancov_cmplog"] }
 sha1 = "0.10"
+kfuzz-concolic = { path = "../kfuzz-concolic" }
+kfuzz-sym = { path = "../kfuzz-sym" }

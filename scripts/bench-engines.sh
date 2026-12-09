@@ -4,8 +4,12 @@
 # fast. Engines:
 #   libfuzzer          cargo-fuzz's libFuzzer, -use_value_profile=1
 #   libafl             kfuzz-libafl without the gradient stage (cmplog + I2S + havoc)
-#   libafl+gradient    kfuzz-libafl as shipped
-# Usage: scripts/bench-engines.sh [harness...]     (TIME=30 SEEDS=5 to change the budget)
+#   libafl+gradient    kfuzz-libafl with the gradient stage
+#   libafl+concolic    kfuzz-libafl without the gradient stage, with the concolic stage
+#                      (the target is also built through kfuzz-rustc; needs rustc-dev and z3)
+#   libafl+both        gradient and concolic stages
+# Usage: scripts/bench-engines.sh [harness...]     (TIME=30 SEEDS=5 to change the budget;
+#                                                    ENGINES="libafl libafl+concolic" to pick columns)
 set -u
 cd "$(dirname "$0")/.."
 TIME=${TIME:-30}
@@ -14,7 +18,8 @@ ROOT=$PWD
 KFUZZ=$ROOT/target/release/cargo-kfuzz
 OUT=$ROOT/bench/.kfuzz/bench
 HARNESSES=("$@")
-[ ${#HARNESSES[@]} -eq 0 ] && HARNESSES=(check_affine check_scaled check_assembled check_xored check_checksum)
+[ ${#HARNESSES[@]} -eq 0 ] && HARNESSES=(check_affine check_scaled check_assembled check_xored check_checksum check_checksum_masked check_product check_float check_nested)
+ENGINES=${ENGINES:-"libfuzzer libafl libafl+gradient libafl+concolic libafl+both"}
 
 now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
 
@@ -23,7 +28,7 @@ cargo build --release -p cargo-kfuzz >&2 || exit 1
 mkdir -p bench/.kfuzz
 "$KFUZZ" init --root bench >/dev/null
 # one throwaway run builds the libafl binaries
-"$KFUZZ" fuzz --root bench --engine libafl --fuzz-time 1 -j 1 >/dev/null 2>&1
+"$KFUZZ" fuzz --root bench --engine libafl --concolic --fuzz-time 1 -j 1 >/dev/null 2>&1
 (cd bench/fuzz && cargo +nightly fuzz build >&2) || exit 1
 TRIPLE=$(rustc +nightly -vV | sed -n 's/^host: //p')
 
@@ -38,9 +43,12 @@ run() {
     libfuzzer)
       "$ROOT/bench/fuzz/target/$TRIPLE/release/$h" -use_value_profile=1 -max_total_time="$TIME" -seed="$seed" \
         -artifact_prefix="$dir/artifacts/" "$dir/corpus" >"$dir/log" 2>&1; code=$? ;;
-    libafl|libafl+gradient)
-      local g=1; [ "$engine" = libafl ] && g=0
-      "$ROOT/bench/fuzz/target/kfuzz-libafl/$h" -max_total_time="$TIME" -seed="$seed" -gradient=$g \
+    libafl|libafl+gradient|libafl+concolic|libafl+both)
+      local g=0 c=0
+      case $engine in libafl+gradient) g=1 ;; libafl+concolic) c=1 ;; libafl+both) g=1; c=1 ;; esac
+      KFUZZ_CONCOLIC_BIN="$ROOT/bench/fuzz/target/concolic/kfuzz-concolic/$h" \
+      KFUZZ_INVENTORY_DIR="$ROOT/bench/fuzz/target/concolic/inventory" \
+      "$ROOT/bench/fuzz/target/kfuzz-libafl/$h" -max_total_time="$TIME" -seed="$seed" -gradient=$g -concolic=$c \
         -artifact_prefix="$dir/artifacts/" "$dir/corpus" >"$dir/log" 2>&1; code=$? ;;
   esac
   t1=$(now)
@@ -52,17 +60,17 @@ run() {
 }
 
 printf '\nbudget %ss, %s seed(s); each cell: seeds that found the bug / median seconds to find it\n\n' "$TIME" "$SEEDS"
-printf '%-16s %-16s %-16s %-16s\n' harness libfuzzer libafl libafl+gradient
+printf '%-22s' harness; for engine in $ENGINES; do printf ' %-17s' "$engine"; done; echo
 for h in "${HARNESSES[@]}"; do
-  row=$(printf '%-16s' "$h")
-  for engine in libfuzzer libafl libafl+gradient; do
+  row=$(printf '%-22s' "$h")
+  for engine in $ENGINES; do
     times=()
     for seed in $(seq 1 "$SEEDS"); do
       times+=("$(run "$engine" "$h" "$seed")")
     done
     found=$(printf '%s\n' "${times[@]}" | grep -vc '^-$')
     median=$(printf '%s\n' "${times[@]}" | grep -v '^-$' | sort -n | awk '{a[NR]=$1} END{if(NR) print a[int((NR+1)/2)]; else print "-"}')
-    row+=$(printf ' %-16s' "$found/$SEEDS  ${median}s")
+    row+=$(printf ' %-17s' "$found/$SEEDS  ${median}s")
   done
   echo "$row"
 done

@@ -11,5 +11,8 @@ mod arbitrary;
 mod input;
 pub mod rt;
 
+#[cfg(feature = "concolic")]
+pub mod concolic;
+
 pub use arbitrary::{length, Arbitrary, MAX_LEN};
 pub use input::Input;

@@ -13,6 +13,7 @@
 //! (not on this one); `cargo kfuzz init` writes the profile that does that.
 
 pub mod cli;
+pub mod concolic;
 mod engine;
 pub mod files;
 pub mod gradient;

@@ -1,0 +1,12 @@
+[package]
+name = "kfuzz-concolic"
+version = "0.1.0"
+edition = "2021"
+description = "Replays a kfuzz-sym trace symbolically and solves for inputs that flip its branches (Z3 over SMT-LIB)"
+
+[dependencies]
+kfuzz-sym = { path = "../kfuzz-sym" }
+
+[[bin]]
+name = "kfuzz-concolic"
+path = "src/main.rs"

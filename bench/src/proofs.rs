@@ -14,3 +14,15 @@ fn check_xored(b: [u8; 8]) {}
 
 #[kfuzz::harness(crate::checksum)]
 fn check_checksum(d: [u8; 8]) {}
+
+#[kfuzz::harness(crate::checksum_masked)]
+fn check_checksum_masked(d: [u8; 8]) {}
+
+#[kfuzz::harness(crate::product)]
+fn check_product(a: u16, b: u16) {}
+
+#[kfuzz::harness(crate::float_affine)]
+fn check_float(x: f64) {}
+
+#[kfuzz::harness(crate::nested)]
+fn check_nested(a: u8, b: u8, c: u16) {}

@@ -1,0 +1,9 @@
+[package]
+name = "kfuzz-sym"
+version = "0.1.0"
+edition = "2021"
+description = "Concolic runtime for kfuzz: the hooks the MIR driver inserts, and the trace format they write"
+
+# No dependencies on purpose: this crate is linked into the program under test, and the
+# analysis side (`kfuzz-concolic`) reads the same trace format from here.
+[dependencies]

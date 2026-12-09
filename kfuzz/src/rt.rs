@@ -116,7 +116,17 @@ fn run<F: std::future::Future>(seed: [u8; 8], fut: F) -> Option<F::Output> {
     #[cfg(not(tokio_unstable))]
     let _ = seed;
     let runtime = builder.build().expect("kfuzz: cannot build the tokio runtime");
-    runtime.block_on(async { tokio::time::timeout(HANG_AFTER, fut).await.ok() })
+    // The future is put on the heap here, in this crate's own code, and polled where it
+    // lies: Tokio moves a future it is given by value (in code the concolic build does not
+    // see), and a move there would leave the arguments the future captured without the
+    // symbolic values they came with. It is dropped inside the runtime, as it was when it
+    // was moved in.
+    let mut fut = Box::pin(fut);
+    runtime.block_on(async move {
+        let out = tokio::time::timeout(HANG_AFTER, fut.as_mut()).await.ok();
+        drop(fut);
+        out
+    })
 }
 
 /// Stand-ins for when kfuzz is built without its `tokio` feature, so that a crate with

@@ -1,0 +1,16 @@
+[package]
+name = "kfuzz-mir"
+version = "0.1.0"
+edition = "2021"
+description = "kfuzz-rustc: a rustc driver that instruments a crate's MIR for concolic execution"
+
+[[bin]]
+name = "kfuzz-rustc"
+path = "src/main.rs"
+
+[dependencies]
+# the operation and type codes the hooks and the replay share
+kfuzz-sym = { path = "../kfuzz-sym" }
+
+# A rustc driver is built against one compiler's internals: see rust-toolchain.toml.
+[workspace]

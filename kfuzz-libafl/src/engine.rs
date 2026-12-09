@@ -35,6 +35,7 @@ use libafl_bolts::{
 use libafl_targets::{extra_counters, CmpLogObserver};
 
 use crate::cli::{self, Options};
+use crate::concolic::{self, ConcolicStage};
 use crate::files;
 use crate::gradient::{self, GradientStage};
 use crate::narrow::NarrowCmps;
@@ -272,6 +273,7 @@ where
         NarrowCmps,
         StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))),
         GradientStage::new(o.gradient),
+        ConcolicStage::new(o.concolic),
         StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations())),
     );
 
@@ -304,6 +306,9 @@ where
         sync_corpus(&state, dir, &mut known);
     }
     if let Some(line) = gradient::stats().summary() {
+        eprintln!("kfuzz-libafl: {line}");
+    }
+    if let Some(line) = concolic::stats().summary() {
         eprintln!("kfuzz-libafl: {line}");
     }
     println!("Done {} runs in {} second(s)", *state.executions() - start_execs, started.elapsed().as_secs());

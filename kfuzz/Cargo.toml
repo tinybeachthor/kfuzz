@@ -11,9 +11,13 @@ macros = ["dep:kfuzz-macros"]
 # paused time and (with `--cfg tokio_unstable`) a seeded scheduler. Without the feature
 # `block_on` still exists but panics, so a crate with async harnesses builds either way.
 tokio = ["dep:tokio"]
+# The concolic build: `Input` tells the trace which bytes are input, and `concolic::main`
+# is the entry point of the binary that records one (see `kfuzz-sym`).
+concolic = ["dep:kfuzz-sym"]
 
 [dependencies]
 kfuzz-macros = { path = "../kfuzz-macros", optional = true }
+kfuzz-sym = { path = "../kfuzz-sym", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "time", "test-util"] }
 
 [dev-dependencies]

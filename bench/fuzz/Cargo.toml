@@ -13,6 +13,7 @@ cargo-fuzz = true
 default = ["libfuzzer"]
 libfuzzer = ["dep:libfuzzer-sys"]
 libafl = ["dep:kfuzz-libafl"]
+concolic = ["kfuzz/concolic"]
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
@@ -28,6 +29,16 @@ members = ["."]
 [profile.kfuzz-libafl]
 inherits = "release"
 debug = "line-tables-only"
+
+# `cargo kfuzz fuzz --concolic` builds the concolic targets with this profile, through
+# `kfuzz-rustc` (which rewrites the MIR of the crates under test). Optimised, so that
+# the standard library's arithmetic is inlined where the rewrite sees it; checks on,
+# so that overflow and bounds checks are decisions the solver can flip.
+[profile.kfuzz-concolic]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+incremental = false
 
 [profile.kfuzz-libafl.package.kfuzz-bench]
 rustflags = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=4", "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Cllvm-args=-sanitizer-coverage-pc-table", "-Cllvm-args=-sanitizer-coverage-trace-compares", "--cfg=fuzzing", "-Cllvm-args=-simplifycfg-branch-fold-threshold=0", "-Ccodegen-units=1"]
@@ -75,6 +86,34 @@ bench = false
 [[bin]]
 name = "check_checksum"
 path = "fuzz_targets/check_checksum.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_checksum_masked"
+path = "fuzz_targets/check_checksum_masked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_product"
+path = "fuzz_targets/check_product.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_float"
+path = "fuzz_targets/check_float.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_nested"
+path = "fuzz_targets/check_nested.rs"
 test = false
 doc = false
 bench = false

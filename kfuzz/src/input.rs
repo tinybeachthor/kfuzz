@@ -20,6 +20,10 @@ impl<'a> Input<'a> {
         let mut out = [0u8; N];
         let avail = self.remaining().min(N);
         out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+        // the one place input bytes enter the program: the concolic trace learns that
+        // these bytes are input bytes `pos..pos + avail`
+        #[cfg(feature = "concolic")]
+        kfuzz_sym::input(out.as_ptr(), self.pos, avail);
         self.pos += avail;
         out
     }

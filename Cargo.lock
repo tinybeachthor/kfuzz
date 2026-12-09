@@ -535,6 +535,7 @@ version = "0.1.0"
 dependencies = [
  "kfuzz",
  "kfuzz-macros",
+ "kfuzz-sym",
  "tokio",
 ]
 
@@ -543,6 +544,13 @@ name = "kfuzz-bench"
 version = "0.1.0"
 dependencies = [
  "kfuzz",
+]
+
+[[package]]
+name = "kfuzz-concolic"
+version = "0.1.0"
+dependencies = [
+ "kfuzz-sym",
 ]
 
 [[package]]
@@ -556,6 +564,8 @@ dependencies = [
 name = "kfuzz-libafl"
 version = "0.1.0"
 dependencies = [
+ "kfuzz-concolic",
+ "kfuzz-sym",
  "libafl",
  "libafl_bolts",
  "libafl_targets",
@@ -570,6 +580,10 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "kfuzz-sym"
+version = "0.1.0"
 
 [[package]]
 name = "konst"

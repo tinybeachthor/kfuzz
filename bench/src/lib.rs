@@ -48,3 +48,39 @@ pub fn checksum(d: [u8; 8]) -> bool {
     }
     !crc == 0xDEAD_BEEF
 }
+
+/// The same checksum without branches: the reflected CRC32 step written with a mask. A
+/// solver that follows the path sees one expression of the input, so it can invert it
+/// (the branching `checksum` above is a different path per input, so it cannot).
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn checksum_masked(d: [u8; 8]) -> bool {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in &d {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc == 0xDEAD_BEEF
+}
+
+/// Two input fields multiplied: moving either one alone says nothing about the other,
+/// so descent has no gradient to follow, while a solver factors it at once.
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn product(a: u16, b: u16) -> bool {
+    u32::from(a) * u32::from(b) == 0xBEEF * 0xCAFE && a > 1 && b > 1
+}
+
+/// A comparison on floats, which the integer comparison hooks of the fast build never see.
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn float_affine(x: f64) -> bool {
+    x * 3.0 - 1.5 == 4.5
+}
+
+/// Three nested conditions, each on a differently transformed field: reaching the bug
+/// takes the right value for each, in turn.
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn nested(a: u8, b: u8, c: u16) -> bool {
+    a == 0x41 && b.wrapping_add(a) == 0x7F && c.wrapping_mul(3) == 0x1234
+}
