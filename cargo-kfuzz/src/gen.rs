@@ -106,7 +106,7 @@ pub fn fuzz_target(path: &str, source_file: &str) -> String {
          #[cfg(not(any(feature = \"libafl\", feature = \"concolic\")))]\n\
          libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));\n\n\
          #[cfg(feature = \"libafl\")]\n\
-         fn main() {{\n    kfuzz_libafl::main(run)\n}}\n\n\
+         fn main() {{\n    kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)\n}}\n\n\
          #[cfg(feature = \"concolic\")]\n\
          fn main() {{\n    kfuzz::concolic::main(run)\n}}\n"
     )
@@ -144,14 +144,17 @@ pub fn auto_target(krate: &str, t: &Target) -> String {
     });
     // what runs the target: a plain call, or `.await` on the Tokio runtime, whose scheduler
     // is seeded by the 8 bytes after the arguments
+    // what it returned goes to the snapshot when outcomes are recorded (`Debug`, if the
+    // type has it: see `kfuzz::outcome::Out`)
+    let record = "{ use kfuzz::rt::{OutputDebug as _, OutputOpaque as _}; (&kfuzz::rt::Out(&out)).kfuzz_output(); }";
     let (seed, run) = if t.is_async {
         let runner = if t.expect_hang { "kfuzz::rt::block_on_expecting_hang" } else { "kfuzz::rt::block_on" };
         (
             "    let seed = input.bytes::<8>();\n",
-            format!("let _ = {runner}(seed, async {{\n        let _ = std::hint::black_box({target}({call}).await);\n    }});"),
+            format!("let _ = {runner}(seed, async {{\n        let out = {target}({call}).await;\n        {record}\n        let _ = std::hint::black_box(out);\n    }});"),
         )
     } else {
-        ("", format!("let _ = std::hint::black_box({target}({call}));"))
+        ("", format!("let out = {target}({call});\n    {record}\n    let _ = std::hint::black_box(out);"))
     };
     let body = if t.expect_panic {
         format!("    // a panic is expected here (`# Panics` in the docs, or `expect_panic` in kfuzz.toml)\n    kfuzz::rt::expecting_panic(|| {{\n        {run}\n    }});\n")
@@ -171,7 +174,7 @@ pub fn auto_target(krate: &str, t: &Target) -> String {
          #[cfg(not(any(feature = \"libafl\", feature = \"concolic\")))]\n\
          libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));\n\n\
          #[cfg(feature = \"libafl\")]\n\
-         fn main() {{\n    kfuzz_libafl::main(run)\n}}\n\n\
+         fn main() {{\n    kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)\n}}\n\n\
          #[cfg(feature = \"concolic\")]\n\
          fn main() {{\n    kfuzz::concolic::main(run)\n}}\n"
     )
@@ -250,9 +253,11 @@ mod tests {
             "let mut a2 = input.any();",
             "let a3: Vec<_> = input.any();",
             "let a4: String = input.any();",
-            "std::hint::black_box(my_crate::m::f(a0, &a1, &mut a2, &a3, &a4))",
+            "let out = my_crate::m::f(a0, &a1, &mut a2, &a3, &a4);",
+            "(&kfuzz::rt::Out(&out)).kfuzz_output();",
+            "std::hint::black_box(out)",
             "libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));",
-            "kfuzz_libafl::main(run)",
+            "kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)",
             "kfuzz::concolic::main(run)",
         ] {
             assert!(s.contains(want), "missing `{want}` in\n{s}");
@@ -271,7 +276,7 @@ mod tests {
     #[test]
     fn a_precondition_helper_filters_the_input_before_the_call() {
         let s = auto_target("c", &target(vec![Arg::Owned, Arg::RefStr], Some("m::__kfuzz_pre_f"), false));
-        let (again, helper, call) = (s.find("kfuzz::Input::new(data)").unwrap(), s.find("c::m::__kfuzz_pre_f(p0, &p1)").unwrap(), s.find("black_box(c::m::f(a0, &a1))").unwrap());
+        let (again, helper, call) = (s.find("kfuzz::Input::new(data)").unwrap(), s.find("c::m::__kfuzz_pre_f(p0, &p1)").unwrap(), s.find("let out = c::m::f(a0, &a1);").unwrap());
         assert!(again < helper && helper < call, "{s}");
         assert!(s.contains("let p1: String = again.any();") && s.contains("return;"), "{s}");
     }
@@ -280,7 +285,7 @@ mod tests {
     fn expected_panics_run_under_the_runtime_helper() {
         let s = auto_target("c", &target(vec![Arg::Owned], None, true));
         assert!(s.contains("kfuzz::rt::expecting_panic(|| {"), "{s}");
-        assert!(s.contains("black_box(c::m::f(a0))"), "{s}");
+        assert!(s.contains("let out = c::m::f(a0);"), "{s}");
     }
 
     fn sample() -> String {
@@ -333,7 +338,7 @@ mod tests {
         let s = fuzz_target("kfuzz_demo::proofs::check_header", "src/proofs.rs");
         assert!(s.contains("kfuzz_demo::proofs::check_header(&mut input);"));
         assert!(s.contains("libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));"));
-        assert!(s.contains("kfuzz_libafl::main(run)") && s.contains("kfuzz::concolic::main(run)"));
+        assert!(s.contains("kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)") && s.contains("kfuzz::concolic::main(run)"));
         assert!(s.starts_with("#![cfg_attr(not(any(feature = \"libafl\", feature = \"concolic\")), no_main)]"));
         assert!(s.contains("src/proofs.rs"));
     }

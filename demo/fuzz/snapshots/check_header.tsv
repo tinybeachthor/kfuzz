@@ -1,0 +1,6 @@
+# kfuzz snapshot of check_header: SHA-1 of each input of fuzz/corpus/check_header/, and what it did.
+# Written by `cargo kfuzz explore --record` or `cargo kfuzz ci --accept`; commit it with the corpus.
+19d857e376d7b319b3b805060920ed4d2ce72a43	ok	None
+20f4eeb59ea1fc8dcc00dd53f8dc4c8bd509fd3f	ok	None
+80a4b0e75a189a02a5b926f038ab094f51650128	ok	Some(0)
+da39a3ee5e6b4b0d3255bfef95601890afd80709	ok	None

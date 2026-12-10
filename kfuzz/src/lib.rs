@@ -9,6 +9,7 @@ pub use kfuzz_macros::{contract, harness, Arbitrary};
 
 mod arbitrary;
 mod input;
+pub mod outcome;
 pub mod rt;
 
 #[cfg(feature = "concolic")]

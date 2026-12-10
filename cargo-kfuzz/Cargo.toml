@@ -12,6 +12,8 @@ serde_json = "1"
 # `explore` traces the corpus with the concolic build and writes the closure report
 kfuzz-concolic = { path = "../kfuzz-concolic" }
 toml = "0.8"
+# snapshots key each corpus input by the SHA-1 of its bytes (as the corpus file names are)
+sha1 = "0.10"
 
 [[bin]]
 name = "cargo-kfuzz"

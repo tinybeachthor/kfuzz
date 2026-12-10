@@ -9,7 +9,9 @@
 
 mod auto;
 mod discover;
+mod ci;
 mod explore;
+mod snapshot;
 mod fuzzout;
 mod gen;
 mod proc;
@@ -23,7 +25,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: cargo kfuzz <init|fuzz|explore> [options]
+usage: cargo kfuzz <init|fuzz|explore|ci> [options]
 
   init      generate fuzz/: a target per #[kfuzz::harness], and auto-harnesses
   fuzz      fuzz every target for --time seconds
@@ -32,6 +34,10 @@ usage: cargo kfuzz <init|fuzz|explore> [options]
             out); then cut the corpus down to the inputs that keep that coverage, and
             report every branch direction of the crate not taken, with the reason
             (.kfuzz/explore/report.json). Needs what --concolic needs.
+  ci        for a pull request: replay the committed corpus against the committed
+            snapshots (fuzz/snapshots/), explore the harnesses that reach the
+            functions changed since --base, and list their branches no run took
+            (.kfuzz/ci/report.json). Needs what explore needs.
 
 options:
   --root DIR            crate root (default: .)
@@ -45,6 +51,14 @@ options:
                         a fixpoint); --fuzz-time is the same
   --keep-corpus         explore: leave the corpus as the rounds left it (by default
                         it is cut down to the inputs that keep its MIR coverage)
+  --record              explore: then write fuzz/snapshots/<harness>.tsv, what each
+                        corpus input does (for `ci`; commit it with fuzz/corpus/)
+  --base REF            ci: compare with the merge base of REF and HEAD (required)
+  --strict              ci: each branch direction of a changed function that no run
+                        took is a finding, not a warning
+  --accept              ci: rewrite the snapshots with what the corpus does now,
+                        after a reviewed behaviour change
+  --ci                  init: also write .github/workflows/kfuzz.yml (unless it exists)
   -j, --jobs N          harnesses to run at once (default: all CPUs);
                         1 = one at a time, with live fuzzer output
   --fuzz-cmd \"...\"      fuzzer command (default: \"cargo +nightly fuzz\")
@@ -71,6 +85,14 @@ struct Opts {
     /// `--engine` was given (explore refuses libfuzzer, but not the default).
     engine_set: bool,
     keep_corpus: bool,
+    /// `--time` was given (`ci` has its own default).
+    time_set: bool,
+    record: bool,
+    base: Option<String>,
+    strict: bool,
+    accept: bool,
+    /// `init --ci`
+    ci_workflow: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +117,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         concolic: false,
         engine_set: false,
         keep_corpus: false,
+        time_set: false,
+        record: false,
+        base: None,
+        strict: false,
+        accept: false,
+        ci_workflow: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -102,8 +130,16 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         match a.as_str() {
             "--root" => o.root = PathBuf::from(val(a)?),
             "--harness" => o.harness = Some(val(a)?),
-            "--fuzz-time" | "--time" => o.fuzz_time = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?,
+            "--fuzz-time" | "--time" => {
+                o.fuzz_time = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?;
+                o.time_set = true;
+            }
             "--keep-corpus" => o.keep_corpus = true,
+            "--record" => o.record = true,
+            "--base" => o.base = Some(val(a)?),
+            "--strict" => o.strict = true,
+            "--accept" => o.accept = true,
+            "--ci" => o.ci_workflow = true,
             "-j" | "--jobs" => {
                 let n: usize = val(a)?.parse().map_err(|_| format!("{a}: not a number"))?;
                 if n == 0 {
@@ -142,6 +178,7 @@ fn main() {
             "init" => init(&o).map(|()| 0),
             "fuzz" => fuzz(&o),
             "explore" => explore::explore(&o),
+            "ci" => ci::ci(&o),
             "triage" | "assist" => Err(format!("`{cmd}` was part of the Kani pipeline, which has been removed; `cargo kfuzz fuzz` runs everything now")),
             "help" | "-h" | "--help" => {
                 println!("{USAGE}");
@@ -296,6 +333,9 @@ fn init(o: &Opts) -> Result<(), String> {
         targets.len(),
         found.skipped.len()
     );
+    if o.ci_workflow {
+        ci::write_workflow(&o.root)?;
+    }
     Ok(())
 }
 

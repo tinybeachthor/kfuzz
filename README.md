@@ -11,8 +11,11 @@ program's MIR with Z3.
 `cargo kfuzz explore` runs fuzzing and both solvers in rounds until a round takes
 no new branch of the program's MIR, then reports every branch direction of the crate
 that no run took, each with a reason: never reached, not input-dependent,
-unsatisfiable on the paths asked, solver timeout. kfuzz used to start with a Kani
-proof pass; that has been removed. Nothing kfuzz prints is a proof.
+unsatisfiable on the paths asked, solver timeout. `cargo kfuzz ci` is the check
+for a pull request: the committed corpus must still behave as its committed
+snapshots say, the harnesses that reach the changed functions are explored, and
+the branches of those functions that no run took are listed. kfuzz used to start
+with a Kani proof pass; that has been removed. Nothing kfuzz prints is a proof.
 
 ```
  public functions (rustdoc JSON)  +  #[kfuzz::harness] (optional, for the rest)
@@ -26,21 +29,25 @@ proof pass; that has been removed. Nothing kfuzz prints is a proof.
         --concolic      + a MIR-instrumented build of each target, traced and solved with Z3
               │
         cargo kfuzz explore ──▶ rounds of libafl + gradient + concolic until nothing new
-                                ──▶ minimized corpus, closure report (.kfuzz/explore/)
+              │                 ──▶ minimized corpus, closure report (.kfuzz/explore/)
+              │   --record      ──▶ fuzz/snapshots/: what each corpus input does (commit both)
+              │
+        cargo kfuzz ci --base origin/main ──▶ replay vs snapshots, explore what changed,
+                                              untaken branches of changed functions
 ```
 
 ## Layout
 
 | path | what |
 |---|---|
-| `kfuzz/` | runtime: `Input` byte decoder, `Arbitrary`, runtime contract checks, `rt::expecting_panic` |
+| `kfuzz/` | runtime: `Input` byte decoder, `Arbitrary`, runtime contract checks, `rt::expecting_panic`, the deterministic Tokio runtime, outcome recording for snapshots |
 | `kfuzz-macros/` | `#[kfuzz::contract(..)]`, `#[kfuzz::harness(..)]`, `#[derive(kfuzz::Arbitrary)]` |
 | `kfuzz-libafl/` | the LibAFL engine and its solver (see Engines) |
 | `kfuzz-sym/` | the concolic runtime: the hooks the instrumented MIR calls, and the trace format |
 | `kfuzz-mir/` | `kfuzz-rustc`, a rustc driver that instruments MIR (its own workspace: it needs a nightly with `rustc-dev`) |
 | `kfuzz-concolic/` | replays a trace into an expression DAG, builds path constraints, solves them with Z3 over SMT-LIB |
-| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz`, `explore` |
-| `demo/` | three functions (one clean, two with bugs), plus the generated `fuzz/` |
+| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz`, `explore`, `ci` |
+| `demo/` | three functions (one clean, two with bugs), plus the generated `fuzz/` with a committed corpus and snapshots |
 | `bench/` | harnesses for comparing engines, and `scripts/bench-engines.sh` |
 
 ## Usage
@@ -66,6 +73,9 @@ cargo kfuzz fuzz --fuzz-time 300 -j 4     # fuzz every target, 4 at a time
 cargo kfuzz fuzz --engine libafl          # the LibAFL engine instead of libFuzzer
 cargo kfuzz fuzz --harness parse::header  # one target: its name, `module::name`, or the function's path
 cargo kfuzz explore --time 120            # rounds until nothing new, then the closure report
+cargo kfuzz explore --record              # ... and snapshot what each corpus input does
+cargo kfuzz ci --base origin/main         # what a pull request runs (see CI)
+cargo kfuzz init --ci                     # also write .github/workflows/kfuzz.yml
 ```
 
 On the demo, `check_header` (a bug behind a 32-bit magic value and a flag
@@ -414,8 +424,10 @@ new, then reports what is left. It needs what `--concolic` needs (nightly with
 3. **A crash** stops that harness (fix it, then explore again); its coverage is
    taken from the corpus and the crash inputs.
 4. **Minimization.** The corpus is cut down to the inputs that keep its MIR
-   coverage (greedy set cover; on a tie the shorter input wins), and the others
-   are deleted; `--keep-corpus` leaves it alone.
+   coverage and the functions it enters (greedy set cover; on a tie the shorter
+   input wins), plus up to 8 inputs whose output no kept input has (the corpus
+   is what `ci` checks behaviour against, and a change can keep every branch and
+   still change a result). The others are deleted; `--keep-corpus` leaves it alone.
 5. **The closure report.** Every branch direction of every function of the crate
    under test (harness glue left out) is either taken by some run or listed with
    its source line and a reason:
@@ -425,7 +437,7 @@ new, then reports what is left. It needs what `--concolic` needs (nightly with
 | `function-never-reached` | no run called the function (in the summary, such functions are counted, not listed) |
 | `never-reached` | the function ran, but no run got as far as this decision |
 | `not-input-dependent` | every run that reached it computed the condition from constants or counters, not the input |
-| `unsat` | Z3 found no input for it on the N paths asked: likely infeasible, **not proved** (only those paths) |
+| `unsat` | Z3 found no input that takes it along the N paths asked. Often it is infeasible, but **not proved**: another path may reach it (a checksum with a branch per bit is the usual case) |
 | `solver-timeout` | Z3 ran out of time on it |
 | `solved-not-taken` | Z3 gave an input, but running it did not take the direction (something the replay does not model) |
 | `model-rejected` | Z3's model failed kfuzz's own check of the expression: a kfuzz bug, please report |
@@ -440,10 +452,10 @@ and `.kfuzz/explore/<h>.json` has each harness's part. On the demo:
 [3/3] check_midpoint: fixpoint after 2 round(s) (3s)
   round 1: 9 input(s), 3 branch and check direction(s) taken, 3 new; the engine reached its fixpoint
   round 2: 10 input(s), 3 branch and check direction(s) taken, 0 new; the engine reached its fixpoint
-  corpus: 1 input(s) kept of 10 (the same MIR branch coverage)
+  corpus: 9 input(s) kept of 10 (the same MIR branch coverage, and 8 more with outputs of their own)
 closure of kfuzz_demo: 18 of 20 branch directions taken (90%) in 5 of 5 functions with branches or checks; 7 of 7 checks reached, 2 with no failing input found on any path asked
   midpoint::{closure#0} (src/lib.rs): 1/2 taken
-    src/lib.rs:6:37 false: unsat on 3 path(s): likely infeasible (not proved)
+    src/lib.rs:6:37 false: unsat on the 3 path(s) asked: no input takes it along them (another path may)
   rle_decoded_len (src/lib.rs): 5/6 taken
     src/lib.rs:43:16 true: the condition did not depend on the input on any run that reached it
 ```
@@ -453,6 +465,70 @@ closure of kfuzz_demo: 18 of 20 branch directions taken (90%) in 5 of 5 function
 input changes directly. Exit status: `0` when every harness ended at a fixpoint or
 its budget, `2` on a crash, `1` when a harness could not run. Engine options for
 the same loop by hand: `-plateau_ms=N`, `-fixpoint=1`, `-concolic_state=FILE`.
+
+**Snapshots** (`explore --record`). After exploring, every input of
+`fuzz/corpus/<h>/` runs once more and `fuzz/snapshots/<h>.tsv` records what it
+did, keyed by the SHA-1 of the input:
+
+| outcome | what the run did |
+|---|---|
+| `ok <value>` | the target returned this, as `Debug` prints it (`(no Debug)` for a type without it; past 256 characters, cut, with a hash of the whole) |
+| `panic <message>` | it panicked: the message, without file and line (they move with every edit) |
+| `never-completes` | its future was still pending after an hour of virtual time |
+| `expected-panic <message>`, `expected-hang` | the same, for a function allowed to (`# Panics`, `expect_panic`, `expect_hang`) |
+| `skipped` | its precondition rejected the input |
+| `crash`, `timeout` | the process died (abort, stack overflow), or the input ran past 10 s |
+| `unstable` | two recording runs disagreed (a `HashMap`'s order in the output, say): only "does it still not fail" is checked |
+
+The generated targets record this themselves (`kfuzz::outcome`): run with
+`-outcomes=FILE INPUT...`, a target writes one line per input, and only then
+formats return values, so fuzzing pays nothing for it. Commit the corpus and the
+snapshots: they are what `ci` compares against.
+
+**CI** (`cargo kfuzz ci --base REF`). What a pull request runs, in four steps:
+
+1. **Replay.** Every committed corpus runs against its snapshot. An input that
+   does something else now, or a new input that fails, is a finding, named with
+   its file and both outcomes. `--accept` rewrites the snapshots instead, once
+   the change has been reviewed.
+2. **What changed.** `git diff` from the merge base of `REF` and `HEAD` to the
+   working tree, mapped to the functions of the crate under test through the
+   function spans `kfuzz-rustc` writes to the inventory. A change inside a
+   closure is the closure's.
+3. **Explore what reaches it.** The harnesses whose committed corpus enters a
+   changed function (from traced runs), and the auto-harnesses of the changed
+   functions, are explored as `explore` does, `--time` seconds each (default 60),
+   on a copy of their corpus. A crash is a finding.
+4. **Report.** Every branch direction of a changed function that no run took,
+   with its reason, and every changed function no run called. Warnings, unless
+   `--strict`, which makes each a finding.
+
+Exit status: `0` nothing found, `2` a finding, `1` an error. The full report is
+`.kfuzz/ci/report.json`. Under GitHub Actions (`GITHUB_ACTIONS=true`) each
+finding and warning is also printed as an annotation, on the source line when
+there is one. `init --ci` writes `.github/workflows/kfuzz.yml` at the root of the
+repository (not over an existing one): Ubuntu, a nightly with `rustc-dev`, `z3`
+from apt, cargo-kfuzz installed from git (set `KFUZZ_GIT` in it), a cache for the
+builds, and the failing inputs and report kept as an artifact on failure.
+
+On the demo, a one-character change to `midpoint`'s rounding
+(`(a.max(b) - a.min(b) + 1) / 2`):
+
+```
+ci: compared with HEAD (merge base d13386f885): 1 function(s) of kfuzz_demo changed: midpoint
+  check_midpoint: input fuzz/corpus/check_midpoint/379dc2b35a0f76121a0fcb7f465331fc58498c66 was `ok 633071232`, now `ok 633071233`
+  ...
+replay: 16 input(s) of 3 harness(es): 4 behaviour change(s)
+explore: 1 harness(es) reach the changed functions, 20s each: check_midpoint
+[1/1] check_midpoint: CRASH (0s)
+  thread 'main' panicked at /path/to/kfuzz/demo/src/lib.rs:8:16:
+  attempt to add with overflow
+ci: FAIL: 4 behaviour change(s), 1 crash(es), 0 untaken branch direction(s) in changed code
+```
+
+The replay caught the changed results (the inputs whose two values differ by an
+odd number), and exploring the changed function found the overflow the `+ 1`
+brings in when the two values are far apart.
 
 **Default engine stays `libfuzzer`, and `--concolic` stays opt-in.** It needs a
 nightly with `rustc-dev` and `z3`, builds every target twice, and has been run
@@ -468,10 +544,10 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 41 unit tests and 29 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`; and 1 for `explore` on a fixture crate that does not use kfuzz, through the real driver and z3: a fixpoint, the two open directions with their reasons, a minimized corpus, and a second run that ends after one round). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo; `explore` on the demo and `bench/` (every planted bug found; the open directions are the ones described under Exploration). Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Not tried on a real crate. |
+| `cargo-kfuzz` | 49 unit tests and 30 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`; and 1 for `explore` on a fixture crate that does not use kfuzz, through the real driver and z3: a fixpoint, the two open directions with their reasons, a minimized corpus, and a second run that ends after one round; and 1 for `ci` on a fixture git repository with three pull requests: a refactor passes, a changed result fails with the input and both outputs, also as a GitHub annotation, `--accept` rewrites the snapshot and the next run passes, and a new branch behind a CRC is reported with its line and reason, a failure only with `--strict`; `init --ci`'s workflow is checked there too). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo; `explore` on the demo and `bench/` (every planted bug found; the open directions are the ones described under Exploration). `ci` on the demo: the committed corpus (16 inputs) replays clean, and a one-character change to `midpoint` fails with 4 changed results and an overflow (see CI). The generated workflow parses as YAML; it has not run on GitHub. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Not tried on a real crate. |
 | `kfuzz-libafl` | 45 unit tests (command line, file naming and corpus writing, compare narrowing, the plateau gate and fixpoint, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the clean harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a real or large crate, long runs (memory), a crash that is not a panic (stack overflow, abort). |
-| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 9 unit tests of the runtime (trace format, recording) and 47 of the replay, solver and closure report (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash; the concolic memory file, coverage and minimization, the reasons and the report's text). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a real or large crate, long runs. |
-| `kfuzz` runtime | 6 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else), and for async 10 tests of `rt::block_on` (virtual time, task order, a hang after one virtual hour, a lost wakeup, seeded `select!` replay) and 5 of the generated async contracts and harnesses. |
+| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 9 unit tests of the runtime (trace format, recording) and 49 of the replay, solver and closure report (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash; the concolic memory file, coverage and minimization, function extents, the reasons and the report's text). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a real or large crate, long runs. |
+| `kfuzz` runtime | 9 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8; the outcome lines: escaping, cutting long values, `Debug` or `(no Debug)` chosen at compile time), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else), and for async 10 tests of `rt::block_on` (virtual time, task order, a hang after one virtual hour, a lost wakeup, seeded `select!` replay) and 5 of the generated async contracts and harnesses. |
 | `kfuzz-macros` | 26 unit tests check the expansion (generated items, parameter order, the derive for structs, enums and generics, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated code under `deny(warnings)`. |
 | not verified | Linux (only macOS was tried; the concolic build too); Ctrl-C itself (SIGTERM and SIGHUP are tested, and share its handler); many harnesses at scale; a large codebase. |
 
@@ -500,7 +576,7 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   of inherent impls. Not yet: methods (`&self`, `&mut self`), trait
   implementations, generic functions, `Self` as a parameter type, a function
   that returns a boxed or pinned future (only `async fn` and `-> impl Future`
-  are awaited), and what a function returns is not recorded. They need a
+  are awaited). They need a
   nightly rustdoc: the JSON format changes with the nightly, so `cargo-kfuzz`
   accepts exactly one (`rustdoc-types` 0.61, format 61).
 - **Hand-written discovery** is a text scan of file modules under `src/`.
@@ -534,6 +610,16 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   context, and gives up on a direction after three questions over all rounds. A
   round's coverage comes from tracing every corpus entry on the concolic build,
   which costs one instrumented run per entry per round.
+- **CI** finds changed functions through the function spans of the crate under
+  test. A change outside a function body (a struct, a `const`, a dependency,
+  `kfuzz.toml`) changes no function, so nothing is explored for it, though the
+  replay still runs every corpus. The diff is taken against the working tree, so
+  uncommitted changes count. Outputs are compared as `Debug` prints them: a value
+  whose `Debug` differs between machines (pointer widths, addresses) shows as a
+  change, and one that differs between two runs is recorded as `unstable` and
+  only checked for failure. A replayed input may run 10 s. The workflow
+  `init --ci` writes has not run on GitHub, and no part of `ci` has run on
+  Linux (the podman machine here is not set up).
 - **Process handling** is Unix-only. Each fuzzer runs in its own process group,
   which is killed (SIGTERM, then SIGKILL after 10 s) when `cargo-kfuzz` receives
   SIGINT/SIGTERM/SIGHUP or the safety timeout expires.
@@ -544,6 +630,8 @@ Planned, in order, one phase at a time: ~~auto-generated harnesses for public
 functions and richer input types (`Vec`, `String`, derive)~~ (done); ~~Tokio async
 harnesses on a deterministic runtime~~ (done); ~~MIR-level concolic execution~~
 (done, opt-in with `--concolic`; see Engines); ~~an exploration loop with a
-closure report~~ (done, `cargo kfuzz explore`); next, a CI mode that replays a
+closure report~~ (done, `cargo kfuzz explore`); ~~a CI mode that replays a
 committed corpus against output snapshots and explores only the functions a change
-touched; then scheduling directed at the functions with unreached branches.
+touched~~ (done, `cargo kfuzz ci`); next, scheduling directed at the functions
+with unreached branches or a change, an ordered compare trace in the fast binary,
+and the gradient stage on floats.

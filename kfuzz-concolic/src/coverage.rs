@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kfuzz_sym::trace::Trace;
+use kfuzz_sym::trace::{Event, Trace};
 
 use crate::replay::Analysis;
 
@@ -54,21 +54,30 @@ pub struct Coverage {
     pub visited: BTreeSet<(u64, u64)>,
     /// The sites where the decision depended on the input in this run.
     pub symbolic: BTreeSet<u64>,
+    /// The instrumented functions the run entered (their inventory ids).
+    pub functions: BTreeSet<u64>,
 }
 
 impl Coverage {
-    pub fn of(an: &Analysis) -> Coverage {
-        Coverage { visited: an.visited.iter().copied().collect(), symbolic: an.constraints.iter().map(|c| c.loc).collect() }
+    /// What the run that wrote `trace` covered, `an` being its replay.
+    pub fn of(trace: &Trace, an: &Analysis) -> Coverage {
+        let functions = trace.events.iter().filter_map(|e| if let Event::FnEntry { f, .. } = e { Some(*f) } else { None }).collect();
+        Coverage { visited: an.visited.iter().copied().collect(), symbolic: an.constraints.iter().map(|c| c.loc).collect(), functions }
     }
 
     pub fn merge(&mut self, other: &Coverage) {
         self.visited.extend(other.visited.iter().copied());
         self.symbolic.extend(other.symbolic.iter().copied());
+        self.functions.extend(other.functions.iter().copied());
     }
 
-    /// Only the sites `keep` accepts.
-    pub fn restrict(&self, keep: &dyn Fn(u64) -> bool) -> Coverage {
-        Coverage { visited: self.visited.iter().filter(|(s, _)| keep(*s)).copied().collect(), symbolic: self.symbolic.iter().filter(|s| keep(**s)).copied().collect() }
+    /// Only the sites `keep` accepts, and the functions `keep_fn` accepts.
+    pub fn restrict(&self, keep: &dyn Fn(u64) -> bool, keep_fn: &dyn Fn(u64) -> bool) -> Coverage {
+        Coverage {
+            visited: self.visited.iter().filter(|(s, _)| keep(*s)).copied().collect(),
+            symbolic: self.symbolic.iter().filter(|s| keep(**s)).copied().collect(),
+            functions: self.functions.iter().filter(|f| keep_fn(**f)).copied().collect(),
+        }
     }
 }
 
@@ -126,9 +135,10 @@ mod tests {
 
     #[test]
     fn coverage_is_restricted_to_the_sites_asked_for() {
-        let c = Coverage { visited: set(&[(1, 0), (2, 1)]), symbolic: [1, 2].into_iter().collect() };
-        let r = c.restrict(&|s| s == 2);
+        let c = Coverage { visited: set(&[(1, 0), (2, 1)]), symbolic: [1, 2].into_iter().collect(), functions: [7, 8].into_iter().collect() };
+        let r = c.restrict(&|s| s == 2, &|f| f == 8);
         assert_eq!(r.visited, set(&[(2, 1)]));
         assert_eq!(r.symbolic, [2].into_iter().collect());
+        assert_eq!(r.functions, [8].into_iter().collect());
     }
 }

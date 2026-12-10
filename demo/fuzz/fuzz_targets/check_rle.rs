@@ -12,7 +12,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));
 
 #[cfg(feature = "libafl")]
 fn main() {
-    kfuzz_libafl::main(run)
+    kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)
 }
 
 #[cfg(feature = "concolic")]

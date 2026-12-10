@@ -109,9 +109,10 @@ fn explore_reaches_a_fixpoint_and_explains_every_branch_it_did_not_take() {
         "{f:#}"
     );
     assert_eq!(f["taken"].as_u64().unwrap() + 2, f["directions"].as_u64().unwrap(), "{f:#}");
-    // the corpus is cut down to what keeps that coverage
+    // the corpus is cut down to what keeps that coverage, and a few inputs with outputs
+    // of their own
     let kept = corpus_size(&root);
-    assert!((1..=4).contains(&kept), "{kept} inputs kept\n{t}");
+    assert!((1..=12).contains(&kept), "{kept} inputs kept\n{t}");
 
     // nothing changed: the corpus already covers everything, so one round settles it
     let again = kfuzz(&root, &["explore", "--time", "120"]);

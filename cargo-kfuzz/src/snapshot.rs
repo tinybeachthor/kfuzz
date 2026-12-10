@@ -1,0 +1,291 @@
+//! Snapshots: what each input of a harness's corpus does, written next to the corpus
+//! (`fuzz/snapshots/<harness>.tsv`) and committed with it, so that `cargo kfuzz ci` can
+//! tell when a change makes an input behave differently.
+//!
+//! An outcome is what `kfuzz::outcome` reports for one run: `ok` and the target's return
+//! value as `Debug` prints it, `panic` and its message (no file or line, which move with
+//! every edit), `never-completes`, `expected-panic`, `expected-hang`, `skipped` (the
+//! precondition said no), or, from here, `crash` (the process died) and `timeout`. An
+//! input is keyed by the SHA-1 of its bytes. Recording runs every input twice, in two
+//! processes; an input whose outcome differs between them is `unstable` (a `HashMap`'s
+//! order in its output, say) and `ci` only checks that it still does not fail.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use sha1::{Digest, Sha1};
+
+use crate::{absolute, corpus_dir, libafl_bin, state_dir, FuzzJob, Opts};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Outcome {
+    pub kind: String,
+    /// As stored: tabs, newlines and backslashes escaped.
+    pub text: String,
+}
+
+impl Outcome {
+    fn new(kind: &str, text: &str) -> Outcome {
+        Outcome { kind: kind.into(), text: text.into() }
+    }
+
+    /// A finding on its own: the run failed in a way no harness setting allows.
+    pub fn is_failure(&self) -> bool {
+        matches!(self.kind.as_str(), "panic" | "never-completes" | "crash" | "timeout" | "error")
+    }
+
+    pub fn show(&self) -> String {
+        if self.text.is_empty() {
+            self.kind.clone()
+        } else {
+            format!("{} {}", self.kind, self.text)
+        }
+    }
+}
+
+/// Outcomes by input SHA-1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot(pub BTreeMap<String, Outcome>);
+
+pub fn path(root: &Path, harness: &str) -> PathBuf {
+    root.join("fuzz").join("snapshots").join(format!("{harness}.tsv"))
+}
+
+pub fn parse(text: &str) -> Snapshot {
+    let mut s = Snapshot::default();
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let mut f = line.splitn(3, '\t');
+        if let (Some(sha), Some(kind)) = (f.next(), f.next()) {
+            s.0.insert(sha.to_string(), Outcome::new(kind, f.next().unwrap_or("")));
+        }
+    }
+    s
+}
+
+pub fn render(harness: &str, s: &Snapshot) -> String {
+    let mut out = format!(
+        "# kfuzz snapshot of {harness}: SHA-1 of each input of fuzz/corpus/{harness}/, and what it did.\n\
+         # Written by `cargo kfuzz explore --record` or `cargo kfuzz ci --accept`; commit it with the corpus.\n"
+    );
+    for (sha, o) in &s.0 {
+        out.push_str(&format!("{sha}\t{}\t{}\n", o.kind, o.text));
+    }
+    out
+}
+
+/// The snapshot of `harness`, if there is one.
+pub fn load(root: &Path, harness: &str) -> Option<Snapshot> {
+    fs::read_to_string(path(root, harness)).ok().map(|t| parse(&t))
+}
+
+pub fn save(root: &Path, harness: &str, s: &Snapshot) -> Result<(), String> {
+    let p = path(root, harness);
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    fs::write(&p, render(harness, s)).map_err(|e| format!("write {}: {e}", p.display()))
+}
+
+pub fn sha1_hex(bytes: &[u8]) -> String {
+    Sha1::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The files of a corpus directory, sorted.
+pub fn corpus_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect()).unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// Runs `bin` (a target built for the libafl engine) on each of `files` with
+/// `-outcomes`, and reads one outcome per file. A process that dies (abort, stack
+/// overflow) leaves the input it was on without a line: that input is a `crash`, and the
+/// rest run in a new process.
+pub fn outcomes(bin: &Path, files: &[PathBuf], scratch: &Path) -> Result<Vec<Outcome>, String> {
+    fs::create_dir_all(scratch).map_err(|e| format!("create {}: {e}", scratch.display()))?;
+    let out_file = scratch.join("outcomes.tsv");
+    let mut results: Vec<Option<Outcome>> = vec![None; files.len()];
+    let mut start = 0;
+    while start < files.len() {
+        let _ = fs::remove_file(&out_file);
+        let status = Command::new(bin)
+            .arg(format!("-outcomes={}", out_file.display()))
+            .args(&files[start..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("could not run {}: {e}", bin.display()))?;
+        let text = fs::read_to_string(&out_file).unwrap_or_default();
+        if text.is_empty() && status.success() {
+            return Err(format!("{} ran but recorded no outcome: was fuzz/ generated by this version? run `cargo kfuzz init` again", bin.display()));
+        }
+        for line in text.lines() {
+            let mut f = line.splitn(3, '\t');
+            let (Some(i), Some(kind)) = (f.next().and_then(|i| i.parse::<usize>().ok()), f.next()) else { continue };
+            if let Some(slot) = results.get_mut(start + i) {
+                *slot = Some(Outcome::new(kind, f.next().unwrap_or("")));
+            }
+        }
+        match (start..files.len()).find(|i| results[*i].is_none()) {
+            None => break,
+            Some(i) => {
+                results[i] = Some(Outcome::new("crash", &died(&status)));
+                start = i + 1;
+            }
+        }
+    }
+    Ok(results.into_iter().map(|r| r.unwrap_or_else(|| Outcome::new("error", "no outcome"))).collect())
+}
+
+fn died(status: &std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("killed by signal {sig}");
+        }
+    }
+    match status.code() {
+        Some(c) => format!("the process exited with status {c}"),
+        None => "the process died".into(),
+    }
+}
+
+/// What the inputs of `corpus` do now (one run each).
+pub fn current(bin: &Path, corpus: &Path, scratch: &Path) -> Result<Snapshot, String> {
+    let files = corpus_files(corpus);
+    let outs = outcomes(bin, &files, scratch)?;
+    let mut s = Snapshot::default();
+    for (f, o) in files.iter().zip(outs) {
+        let bytes = fs::read(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        s.0.insert(sha1_hex(&bytes), o);
+    }
+    Ok(s)
+}
+
+/// Two runs of every input; one whose outcome differs between them is `unstable`.
+pub fn record(bin: &Path, corpus: &Path, scratch: &Path) -> Result<Snapshot, String> {
+    let (a, b) = (current(bin, corpus, scratch)?, current(bin, corpus, scratch)?);
+    Ok(merge_runs(a, &b))
+}
+
+fn merge_runs(a: Snapshot, b: &Snapshot) -> Snapshot {
+    Snapshot(a.0.into_iter().map(|(sha, o)| if b.0.get(&sha) == Some(&o) { (sha, o) } else { (sha, Outcome::new("unstable", &o.text)) }).collect())
+}
+
+/// Records and saves the snapshot of each of `jobs`, from its corpus.
+pub fn record_all(o: &Opts, root: &Path, jobs: &[&FuzzJob]) -> Result<(), String> {
+    let scratch = absolute(&state_dir(o))?.join("snapshots");
+    let mut inputs = 0;
+    for j in jobs {
+        let s = record(&libafl_bin(root, &j.name), &absolute(&corpus_dir(o, &j.name))?, &scratch.join(&j.name))?;
+        inputs += s.0.len();
+        let unstable = s.0.values().filter(|o| o.kind == "unstable").count();
+        if unstable > 0 {
+            println!("snapshot of {}: {unstable} input(s) gave a different output on a second run (recorded as unstable)", j.name);
+        }
+        save(root, &j.name, &s)?;
+    }
+    println!("snapshots: {inputs} input(s) of {} harness(es) recorded in fuzz/snapshots/; commit them with fuzz/corpus/ for `cargo kfuzz ci`", jobs.len());
+    if git_ignores(root, &root.join("fuzz").join("corpus")) {
+        println!("note: git ignores fuzz/corpus/ here; `cargo kfuzz ci` needs it committed (remove it from .gitignore)");
+    }
+    Ok(())
+}
+
+fn git_ignores(root: &Path, p: &Path) -> bool {
+    Command::new("git").arg("-C").arg(root).args(["check-ignore", "-q"]).arg(p).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// One difference between a snapshot and what the corpus does now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The input did something else before.
+    Changed { sha: String, was: Outcome, now: Outcome },
+    /// An input the snapshot does not have, which fails.
+    NewFailure { sha: String, now: Outcome },
+    /// An input the snapshot does not have (not a finding).
+    New { sha: String },
+    /// An input of the snapshot that is no longer in the corpus (not a finding).
+    Missing { sha: String },
+}
+
+impl Change {
+    pub fn is_finding(&self) -> bool {
+        matches!(self, Change::Changed { .. } | Change::NewFailure { .. })
+    }
+}
+
+pub fn diff(old: Option<&Snapshot>, now: &Snapshot) -> Vec<Change> {
+    let empty = Snapshot::default();
+    let old = old.unwrap_or(&empty);
+    let mut out = Vec::new();
+    for (sha, n) in &now.0 {
+        match old.0.get(sha) {
+            None if n.is_failure() => out.push(Change::NewFailure { sha: sha.clone(), now: n.clone() }),
+            None => out.push(Change::New { sha: sha.clone() }),
+            // only whether it fails can be compared
+            Some(w) if w.kind == "unstable" => {
+                if n.is_failure() {
+                    out.push(Change::Changed { sha: sha.clone(), was: w.clone(), now: n.clone() });
+                }
+            }
+            Some(w) if w != n => out.push(Change::Changed { sha: sha.clone(), was: w.clone(), now: n.clone() }),
+            Some(_) => {}
+        }
+    }
+    for sha in old.0.keys().filter(|s| !now.0.contains_key(*s)) {
+        out.push(Change::Missing { sha: sha.clone() });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(entries: &[(&str, &str, &str)]) -> Snapshot {
+        Snapshot(entries.iter().map(|(s, k, t)| (s.to_string(), Outcome::new(k, t))).collect())
+    }
+
+    #[test]
+    fn a_snapshot_survives_rendering() {
+        let s = snap(&[("aa", "ok", "Some(3)"), ("bb", "panic", "index out of bounds\\tx"), ("cc", "never-completes", "")]);
+        let text = render("h", &s);
+        assert!(text.starts_with("# kfuzz snapshot of h"));
+        assert_eq!(parse(&text), s);
+    }
+
+    #[test]
+    fn changes_are_findings_and_new_or_missing_inputs_are_not() {
+        let old = snap(&[("a", "ok", "1"), ("b", "ok", "2"), ("c", "ok", "3"), ("u", "unstable", "{1, 2}")]);
+        let now = snap(&[("a", "ok", "1"), ("b", "ok", "5"), ("d", "ok", "4"), ("e", "panic", "boom"), ("u", "ok", "{2, 1}")]);
+        let d = diff(Some(&old), &now);
+        assert_eq!(
+            d,
+            [
+                Change::Changed { sha: "b".into(), was: Outcome::new("ok", "2"), now: Outcome::new("ok", "5") },
+                Change::New { sha: "d".into() },
+                Change::NewFailure { sha: "e".into(), now: Outcome::new("panic", "boom") },
+                Change::Missing { sha: "c".into() },
+            ]
+        );
+        assert_eq!(d.iter().filter(|c| c.is_finding()).count(), 2);
+        let now = snap(&[("u", "panic", "boom")]);
+        assert!(diff(Some(&old), &now).iter().any(|c| matches!(c, Change::Changed { sha, .. } if sha == "u")), "an unstable input that now fails is a change");
+        let fresh = diff(None, &snap(&[("x", "ok", "1"), ("y", "timeout", "")]));
+        assert_eq!(fresh.iter().filter(|c| c.is_finding()).count(), 1, "without a snapshot only failures count");
+    }
+
+    #[test]
+    fn a_second_run_that_disagrees_makes_the_input_unstable() {
+        let a = snap(&[("a", "ok", "1"), ("b", "ok", "{x, y}")]);
+        let b = snap(&[("a", "ok", "1"), ("b", "ok", "{y, x}")]);
+        let m = merge_runs(a, &b);
+        assert_eq!(m.0["a"].kind, "ok");
+        assert_eq!(m.0["b"].kind, "unstable");
+    }
+}

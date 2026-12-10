@@ -8,6 +8,8 @@ target/
 **/fuzz/target/
 **/fuzz/artifacts/
 **/fuzz/corpus/
+# the demo's corpus is committed, with its snapshots: `cargo kfuzz ci --root demo` uses both
+!demo/fuzz/corpus/
 **/fuzz/coverage/
 
 .DS_Store

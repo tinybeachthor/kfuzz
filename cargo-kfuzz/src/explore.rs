@@ -10,7 +10,7 @@
 //! After each round every corpus entry is run through the concolic build and its trace
 //! replayed, which gives the MIR branch coverage the rounds are compared on.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,10 +20,10 @@ use kfuzz_concolic::closure::{self, Report};
 use kfuzz_concolic::coverage::{self, Coverage};
 use kfuzz_concolic::memory::Memory;
 use kfuzz_concolic::replay::replay;
-use kfuzz_concolic::sites::Sites;
+use kfuzz_concolic::sites::{self, Function, Sites};
 use serde_json::{json, Value};
 
-use crate::{absolute, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, discover, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
+use crate::{absolute, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, discover, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, snapshot, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
 
 /// How long one traced run of a corpus entry may take.
 const TRACE_LIMIT: Duration = Duration::from_secs(10);
@@ -41,7 +41,7 @@ pub enum Stop {
 }
 
 impl Stop {
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Stop::Fixpoint => "fixpoint",
             Stop::Budget => "budget",
@@ -59,10 +59,12 @@ pub struct Explored {
     /// Restricted to the crate under test.
     pub coverage: Coverage,
     pub memory: Memory,
+    /// For a crash or a failure: the engine's summary of it (panic location, message, input).
+    pub summary: Vec<String>,
 }
 
 impl Explored {
-    fn head(&self) -> String {
+    pub fn head(&self) -> String {
         match self.stop {
             Stop::Fixpoint => format!("fixpoint after {} round(s)", self.rounds),
             Stop::Budget => format!("out of time after {} round(s)", self.rounds),
@@ -73,22 +75,39 @@ impl Explored {
 }
 
 /// What every harness shares: where things are, and the crate's inventory.
-struct Ctx {
-    root: PathBuf,
-    krate: String,
+pub struct Ctx {
+    pub root: PathBuf,
+    pub krate: String,
     /// Every instrumented crate's sites (the replay needs them all).
-    all: Sites,
+    pub all: Sites,
     /// The crate under test's: what coverage and the report count.
-    mine: Sites,
+    pub mine: Sites,
+    /// The crate under test's functions (harness glue left out), by inventory id.
+    pub functions: HashMap<u64, Function>,
 }
 
-pub fn explore(o: &Opts) -> Result<i32, String> {
+/// Where one harness is explored, and how.
+pub struct Plan {
+    /// The corpus the rounds start from and add to.
+    pub corpus: PathBuf,
+    /// `<state>/<harness>/` holds what the solver learned, `<state>/<harness>.json` the report.
+    pub state: PathBuf,
+    /// The log is `.kfuzz/logs/<log>-<harness>.log`.
+    pub log: &'static str,
+    /// Cut the corpus down to the inputs that keep its coverage, deleting the others.
+    pub minimize: bool,
+    pub budget: Duration,
+}
+
+/// What `explore` and `ci` both need first: z3, both builds of the targets, and the
+/// crate's inventory.
+pub fn setup(o: &Opts, cmd: &str) -> Result<(Vec<FuzzJob>, Ctx), String> {
     if o.engine_set && o.engine != Engine::Libafl {
-        return Err("explore runs the libafl engine (with its gradient and concolic stages); drop --engine".into());
+        return Err(format!("{cmd} runs the libafl engine (with its gradient and concolic stages); drop --engine"));
     }
     let z3 = std::env::var("KFUZZ_Z3").unwrap_or_else(|_| "z3".into());
     if Command::new(&z3).arg("-version").output().map(|out| !out.status.success()).unwrap_or(true) {
-        return Err(format!("explore asks Z3 for inputs, and `{z3} -version` does not run: install z3 (`brew install z3`, `apt install z3`) or point KFUZZ_Z3 at it"));
+        return Err(format!("{cmd} asks Z3 for inputs, and `{z3} -version` does not run: install z3 (`brew install z3`, `apt install z3`) or point KFUZZ_Z3 at it"));
     }
     let jobs: Vec<FuzzJob> = selected(o)?.into_iter().map(|name| FuzzJob { name }).collect();
     build_libafl(o, &jobs)?;
@@ -100,10 +119,19 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
     let glue: HashSet<String> = discover::find(&o.root)?.iter().map(|h| h.qualified()).collect();
     let mut mine = Sites::load_crate(&inv, &krate);
     mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
-    let ctx = Ctx { all: Sites::load(&inv), mine, root, krate };
+    let mut functions = sites::functions(&inv, &krate);
+    functions.retain(|_, f| !glue.contains(&closure::display_name(&f.name)));
+    let ctx = Ctx { all: Sites::load(&inv), mine, functions, root, krate };
     if ctx.mine.0.is_empty() {
         eprintln!("warning: the inventory has no branches of `{}`: the closure report will be empty", ctx.krate);
     }
+    Ok((jobs, ctx))
+}
+
+pub fn explore(o: &Opts) -> Result<i32, String> {
+    let (jobs, ctx) = setup(o, "explore")?;
+    let budget = Duration::from_secs(o.fuzz_time);
+    let state = absolute(&state_dir(o))?.join("explore");
 
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = o.jobs.unwrap_or(cpus).clamp(1, jobs.len().max(1));
@@ -114,7 +142,15 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
         state_dir(o).display()
     );
     fs::create_dir_all(state_dir(o).join("logs")).map_err(|e| e.to_string())?;
-    let results = run_jobs(&jobs, workers, &|job, say| explore_one(o, &ctx, job, say), &|r: &Explored| r.head())?;
+    let results = run_jobs(
+        &jobs,
+        workers,
+        &|job, say| {
+            let plan = Plan { corpus: absolute(&corpus_dir(o, &job.name))?, state: state.clone(), log: "explore", minimize: !o.keep_corpus, budget };
+            explore_one(o, &ctx, job, &plan, say)
+        },
+        &|r: &Explored| r.head(),
+    )?;
 
     let mut cov = Coverage::default();
     let mut mem = Memory::default();
@@ -149,6 +185,10 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
     if !failed.is_empty() {
         println!("could not run: {}  (see .kfuzz/logs/explore-<harness>.log)", failed.join(", "));
     }
+    if o.record {
+        let recorded: Vec<&FuzzJob> = jobs.iter().zip(&results).filter(|(_, r)| r.as_ref().is_some_and(|r| r.stop != Stop::Failed)).map(|(j, _)| j).collect();
+        snapshot::record_all(o, &ctx.root, &recorded)?;
+    }
     Ok(if !crashed.is_empty() {
         EXIT_CRASHES
     } else if !failed.is_empty() {
@@ -158,19 +198,19 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
     })
 }
 
-fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) -> Result<Explored, String> {
+pub fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<Explored, String> {
     let started = Instant::now();
-    let budget = Duration::from_secs(o.fuzz_time);
-    let dir = absolute(&state_dir(o))?.join("explore").join(&job.name);
+    let budget = plan.budget;
+    let dir = plan.state.join(&job.name);
     // what the solver learned belongs to this build of the crate: start afresh
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let memory_file = dir.join("concolic.tsv");
-    let corpus = absolute(&corpus_dir(o, &job.name))?;
+    let corpus = plan.corpus.clone();
     fs::create_dir_all(&corpus).map_err(|e| format!("create {}: {e}", corpus.display()))?;
     let artifacts = ctx.root.join("fuzz").join("artifacts").join(&job.name);
     fs::create_dir_all(&artifacts).map_err(|e| format!("create {}: {e}", artifacts.display()))?;
-    let log_path = state_dir(o).join("logs").join(format!("explore-{}.log", job.name));
+    let log_path = state_dir(o).join("logs").join(format!("{}-{}.log", plan.log, job.name));
     let mut log = String::new();
     let bin = concolic_bin(&ctx.root, &job.name);
     let scratch = dir.join("scratch");
@@ -179,6 +219,9 @@ fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) 
     let (mut entries, _) = trace_corpus(ctx, &bin, &scratch, &corpus);
     let mut taken: BTreeSet<(u64, u64)> = union(&entries).visited;
     let mut rounds = 0;
+    let mut summary = Vec::new();
+    // what the crashing inputs cover (they are not in the corpus)
+    let mut crashing = Coverage::default();
     let stop = loop {
         let left = budget.saturating_sub(started.elapsed()).as_secs();
         if left == 0 {
@@ -202,15 +245,18 @@ fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) 
         fs::write(&log_path, &log).map_err(|e| format!("write {}: {e}", log_path.display()))?;
         let kind = fuzzout::classify(out.success, out.timed_out, &out.output);
         if kind != fuzzout::Kind::Clean {
-            for l in fuzzout::summarize(kind, &out.output) {
-                say(l);
+            summary = fuzzout::summarize(kind, &out.output);
+            for l in &summary {
+                say(l.clone());
             }
             say(format!("log: {}", log_path.display()));
-            let stop = if kind == fuzzout::Kind::Crash { Stop::Crash } else { Stop::Failed };
+            if kind != fuzzout::Kind::Crash {
+                return Ok(Explored { stop: Stop::Failed, rounds, seconds: started.elapsed().as_secs_f64(), coverage: union(&entries), memory: Memory::load(&memory_file), summary });
+            }
             // what the run found before it stopped, and the crashing inputs themselves
-            let (mut found, _) = trace_corpus(ctx, &bin, &scratch, &corpus);
-            found.extend(trace_corpus(ctx, &bin, &scratch, &artifacts).0);
-            return Ok(Explored { stop, rounds, seconds: started.elapsed().as_secs_f64(), coverage: union(&found), memory: Memory::load(&memory_file) });
+            entries = trace_corpus(ctx, &bin, &scratch, &corpus).0;
+            crashing = union(&trace_corpus(ctx, &bin, &scratch, &artifacts).0);
+            break Stop::Crash;
         }
         let at_fixpoint = out.output.contains("kfuzz-libafl: fixpoint:");
         let (traced, failures) = trace_corpus(ctx, &bin, &scratch, &corpus);
@@ -233,8 +279,29 @@ fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) 
         }
     };
 
-    if !o.keep_corpus {
-        let keep = coverage::minimize(&entries.iter().map(|e| (e.len, &e.cov.visited)).collect::<Vec<_>>());
+    if plan.minimize {
+        // the functions an input enters count too: `ci` picks harnesses by them
+        let covers: Vec<BTreeSet<(u64, u64)>> = entries.iter().map(|e| e.cov.visited.iter().copied().chain(e.cov.functions.iter().map(|f| (*f, ENTERED))).collect()).collect();
+        let mut keep = coverage::minimize(&entries.iter().zip(&covers).map(|(e, c)| (e.len, c)).collect::<Vec<_>>());
+        // the snapshot of this corpus is what `ci` checks behaviour against, and a change
+        // can keep every branch and still change a result: keep a few more inputs, each
+        // with an output none of the others has
+        let files: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        let mut extra = 0;
+        if let Ok(outs) = snapshot::outcomes(&libafl_bin(&ctx.root, &job.name), &files, &dir.join("outcomes")) {
+            let mut seen: HashSet<&snapshot::Outcome> = keep.iter().map(|i| &outs[*i]).collect();
+            let mut rest: Vec<usize> = (0..entries.len()).filter(|i| !keep.contains(i)).collect();
+            rest.sort_by_key(|i| (entries[*i].len, *i));
+            for i in rest {
+                if extra == EXTRA_OUTPUTS {
+                    break;
+                }
+                if !outs[i].is_failure() && seen.insert(&outs[i]) {
+                    keep.push(i);
+                    extra += 1;
+                }
+            }
+        }
         let keep: HashSet<usize> = keep.into_iter().collect();
         let mut removed = 0;
         for (i, e) in entries.iter().enumerate() {
@@ -243,11 +310,13 @@ fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) 
             }
         }
         if removed > 0 {
-            say(format!("corpus: {} input(s) kept of {} (the same MIR branch coverage)", entries.len() - removed, entries.len()));
+            let more = if extra > 0 { format!(", and {extra} more with outputs of their own") } else { String::new() };
+            say(format!("corpus: {} input(s) kept of {} (the same MIR branch coverage{more})", entries.len() - removed, entries.len()));
             entries = entries.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, e)| e).collect();
         }
     }
-    let coverage = union(&entries);
+    let mut coverage = union(&entries);
+    coverage.merge(&crashing);
     let memory = Memory::load(&memory_file);
     let report = closure::report(&ctx.mine, &coverage, &memory);
     let reached = Report { functions: report.functions.into_iter().filter(|f| f.reached).collect() };
@@ -256,22 +325,27 @@ fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, say: &mut dyn FnMut(String)) 
     doc["stop"] = json!(stop.code());
     doc["rounds"] = json!(rounds);
     doc["seconds"] = json!(round1(started.elapsed().as_secs_f64()));
-    let path = absolute(&state_dir(o))?.join("explore").join(format!("{}.json", job.name));
+    let path = plan.state.join(format!("{}.json", job.name));
     write_json(&path, &doc)?;
     say(format!("{} of {} direction(s) taken in the {} function(s) it reached; log: {}", reached.taken(), reached.directions(), reached.functions.len(), log_path.display()));
-    Ok(Explored { stop, rounds, seconds: started.elapsed().as_secs_f64(), coverage, memory })
+    Ok(Explored { stop, rounds, seconds: started.elapsed().as_secs_f64(), coverage, memory, summary })
 }
 
+/// The direction a function's entry stands for in the minimization (no site has it).
+const ENTERED: u64 = u64::MAX - 1;
+/// Inputs the minimization keeps beyond coverage, for outputs no kept input has.
+const EXTRA_OUTPUTS: usize = 8;
+
 /// A corpus entry and what its run covered of the crate under test.
-struct Entry {
-    path: PathBuf,
-    len: usize,
-    cov: Coverage,
+pub struct Entry {
+    pub path: PathBuf,
+    pub len: usize,
+    pub cov: Coverage,
 }
 
 /// Runs every corpus entry through the concolic build. Entries that cannot be traced are
 /// left out (and counted): they are never removed by the minimization either.
-fn trace_corpus(ctx: &Ctx, bin: &Path, scratch: &Path, corpus: &Path) -> (Vec<Entry>, usize) {
+pub fn trace_corpus(ctx: &Ctx, bin: &Path, scratch: &Path, corpus: &Path) -> (Vec<Entry>, usize) {
     let mut files: Vec<PathBuf> = fs::read_dir(corpus).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect()).unwrap_or_default();
     files.sort();
     let mut out = Vec::new();
@@ -284,7 +358,7 @@ fn trace_corpus(ctx: &Ctx, bin: &Path, scratch: &Path, corpus: &Path) -> (Vec<En
         match coverage::run_traced(bin, scratch, &bytes, TRACE_LIMIT) {
             Ok(t) => {
                 let an = replay(&t.trace, &ctx.all);
-                let cov = Coverage::of(&an).restrict(&|s| ctx.mine.0.contains_key(&s));
+                let cov = Coverage::of(&t.trace, &an).restrict(&|s| ctx.mine.0.contains_key(&s), &|f| ctx.functions.contains_key(&f));
                 out.push(Entry { path, len: bytes.len(), cov });
             }
             Err(_) => failures += 1,
@@ -293,7 +367,7 @@ fn trace_corpus(ctx: &Ctx, bin: &Path, scratch: &Path, corpus: &Path) -> (Vec<En
     (out, failures)
 }
 
-fn union(entries: &[Entry]) -> Coverage {
+pub fn union(entries: &[Entry]) -> Coverage {
     let mut c = Coverage::default();
     for e in entries {
         c.merge(&e.cov);
@@ -301,17 +375,17 @@ fn union(entries: &[Entry]) -> Coverage {
     c
 }
 
-fn round1(x: f64) -> f64 {
+pub fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
 /// A source path as shown: relative to the crate root when it is under it.
-fn shorten(root: &Path, path: &str) -> String {
+pub fn shorten(root: &Path, path: &str) -> String {
     let p = Path::new(path);
     p.strip_prefix(root).map_or_else(|_| path.to_string(), |r| r.display().to_string())
 }
 
-fn report_json(r: &Report, ctx: &Ctx) -> Value {
+pub fn report_json(r: &Report, ctx: &Ctx) -> Value {
     let short = |p: &str| shorten(&ctx.root, p);
     let functions: Vec<Value> = r
         .functions
@@ -352,7 +426,7 @@ fn report_json(r: &Report, ctx: &Ctx) -> Value {
     })
 }
 
-fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }

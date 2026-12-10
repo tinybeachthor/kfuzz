@@ -75,6 +75,43 @@ impl Sites {
     }
 }
 
+/// An instrumented function, from the inventory's `F` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    /// The source file as rustc named it (absolute for a path dependency).
+    pub file: String,
+    /// First and last line of the whole function, 1-based, inclusive.
+    pub lines: (u32, u32),
+}
+
+/// The functions of one crate's inventory, by id.
+pub fn functions(dir: &Path, krate: &str) -> HashMap<u64, Function> {
+    std::fs::read_to_string(dir.join(format!("{krate}.tsv"))).map(|t| parse_functions(&t)).unwrap_or_default()
+}
+
+pub fn parse_functions(text: &str) -> HashMap<u64, Function> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 4 || f[1] != "F" {
+            continue;
+        }
+        let (Ok(id), Some((file, lines))) = (u64::from_str_radix(f[0], 16), span_lines(f[3])) else { continue };
+        out.insert(id, Function { name: f[2].to_string(), file, lines });
+    }
+    out
+}
+
+/// `file:l1:c1: l2:c2` (rustc's diagnostic form of a span) → the file and both lines.
+pub fn span_lines(span: &str) -> Option<(String, (u32, u32))> {
+    let (start, end) = span.rsplit_once(": ")?;
+    let mut s = start.rsplitn(3, ':');
+    let (_col, line, file) = (s.next()?, s.next()?.parse().ok()?, s.next()?);
+    let last = end.split(':').next()?.parse().ok()?;
+    Some((file.to_string(), (line, last)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +126,18 @@ mod tests {
         assert_eq!(s.get(0xff).unwrap().kind, SiteKind::Assert { kind: 1 });
         assert_eq!(s.get(0x10).unwrap().kind, SiteKind::Switch { values: vec![], otherwise: false });
         assert_eq!(s.get(0x2a).unwrap().func, "m::f");
+    }
+
+    #[test]
+    fn function_lines_give_each_function_its_extent() {
+        let t = "2a\tS\tm::f\tsrc/lib.rs:3:5: 3:9\t0,7\t1\nb7\tF\tm::f\t/r/src/lib.rs:2:1: 9:2\nc8\tF\tg::{closure#0}\tsrc/a b.rs:4:13: 4:30\nzz\tF\tbad\tx\n";
+        let f = parse_functions(t);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[&0xb7], Function { name: "m::f".into(), file: "/r/src/lib.rs".into(), lines: (2, 9) });
+        assert_eq!(f[&0xc8].file, "src/a b.rs");
+        assert_eq!(f[&0xc8].lines, (4, 4));
+        let mut s = Sites::default();
+        s.parse(t);
+        assert_eq!(s.0.len(), 1, "function lines are not sites");
     }
 }

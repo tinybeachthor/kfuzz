@@ -193,6 +193,6 @@ fn init_writes_a_crate_that_builds_for_both_engines() {
     assert!(toml.contains("kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }"), "{toml}");
     assert!(toml.contains("[profile.kfuzz-libafl.package.my-crate]") && toml.contains("[profile.kfuzz-libafl.package.my-crate-fuzz]"), "{toml}");
     let target = fs::read_to_string(root.join("fuzz/fuzz_targets/check_f.rs")).unwrap();
-    assert!(target.contains("my_crate::proofs::check_f(&mut input);") && target.contains("kfuzz_libafl::main(run)"), "{target}");
+    assert!(target.contains("my_crate::proofs::check_f(&mut input);") && target.contains("kfuzz::rt::outcomes_or(run, kfuzz_libafl::main)"), "{target}");
     let _ = fs::remove_dir_all(&root);
 }

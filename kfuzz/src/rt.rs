@@ -19,6 +19,10 @@ pub fn check_post(ok: bool, func: &str, cond: &str) {
     }
 }
 
+// ---- outcomes -------------------------------------------------------------------
+
+pub use crate::outcome::{outcomes_or, Out, OutputDebug, OutputOpaque};
+
 // ---- expected panics ----------------------------------------------------------
 
 use std::cell::Cell;
@@ -66,6 +70,7 @@ pub fn expecting_panic(f: impl FnOnce()) {
         if is_contract_violation(&*payload) {
             std::panic::resume_unwind(payload);
         }
+        crate::outcome::record(crate::outcome::Recorded::ExpectedPanic(crate::outcome::message(&*payload)));
     }
 }
 
@@ -104,7 +109,11 @@ pub fn block_on<F: std::future::Future>(seed: [u8; 8], fut: F) -> F::Output {
 /// [`block_on`] for a future that is allowed not to complete: `None` instead of a panic.
 #[cfg(feature = "tokio")]
 pub fn block_on_expecting_hang<F: std::future::Future>(seed: [u8; 8], fut: F) -> Option<F::Output> {
-    run(seed, fut)
+    let out = run(seed, fut);
+    if out.is_none() {
+        crate::outcome::record(crate::outcome::Recorded::ExpectedHang);
+    }
+    out
 }
 
 #[cfg(feature = "tokio")]

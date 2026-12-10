@@ -97,6 +97,9 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
     let mut body = orig.clone();
     let blocks = std::mem::take(body.basic_blocks.as_mut());
     let decls = std::mem::take(&mut body.local_decls);
+    // the function's whole extent, for `cargo kfuzz ci` to tell which functions a diff touched
+    let span = tcx.sess.source_map().span_to_diagnostic_string(body.span.source_callsite());
+    inventory(tcx, format!("{:x}\tF\t{}\t{span}", fn_id(tcx, def_id.to_def_id()), tcx.def_path_str(def_id.to_def_id())));
     let unit = {
         let mut decls = decls;
         let unit = decls.push(LocalDecl::new(tcx.types.unit, body.span));
@@ -123,14 +126,18 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
 }
 
 /// One line per branch site of the crate, for `kfuzz-concolic` to learn the alternatives
-/// of a `switchInt` and the source line of a site.
+/// of a `switchInt` and the source line of a site, and one per instrumented function
+/// (`F`: its id, name and whole span). The file is `<crate>.tsv`, or `<crate>.bin.tsv` for
+/// a crate with a `main`: a package's `src/main.rs` has the same crate name as its
+/// `src/lib.rs`, and would replace the library's inventory.
 fn inventory(tcx: TyCtxt<'_>, line: String) {
     static FILE: Mutex<Option<File>> = Mutex::new(None);
     let Ok(dir) = std::env::var("KFUZZ_INVENTORY_DIR") else { return };
     let mut f = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if f.is_none() {
         let _ = std::fs::create_dir_all(&dir);
-        let path = std::path::Path::new(&dir).join(format!("{}.tsv", tcx.crate_name(LOCAL_CRATE)));
+        let kind = if tcx.entry_fn(()).is_some() { ".bin" } else { "" };
+        let path = std::path::Path::new(&dir).join(format!("{}{kind}.tsv", tcx.crate_name(LOCAL_CRATE)));
         *f = File::create(path).ok();
     }
     if let Some(f) = f.as_mut() {

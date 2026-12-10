@@ -61,8 +61,8 @@ impl Reason {
             Reason::NeverReached => "no run got as far as this decision".into(),
             Reason::NotInputDependent => "the condition did not depend on the input on any run that reached it".into(),
             Reason::SolvedNotTaken { times } => format!("Z3 found {times} input(s) for it, but none took it when run"),
-            Reason::Unsat { paths, timeouts: 0 } => format!("unsat on {paths} path(s): likely infeasible (not proved)"),
-            Reason::Unsat { paths, timeouts } => format!("unsat on {paths} path(s), timed out on {timeouts}"),
+            Reason::Unsat { paths, timeouts: 0 } => format!("unsat on the {paths} path(s) asked: no input takes it along them (another path may)"),
+            Reason::Unsat { paths, timeouts } => format!("unsat on the {paths} path(s) asked, and Z3 timed out on {timeouts}"),
             Reason::Timeout { times } => format!("Z3 timed out ({times} time(s))"),
             Reason::ModelRejected { times } => format!("Z3's model failed kfuzz's own check ({times} time(s)): a bug in kfuzz"),
             Reason::NotAsked => "input-dependent, but never asked about (the run stopped first, or the per-input question limit)".into(),
@@ -161,6 +161,8 @@ pub fn label(site: &Site, dir: u64) -> String {
         (true, 0) => "false".into(),
         (true, OTHERWISE) => "true".into(),
         (_, OTHERWISE) => "otherwise".into(),
+        // a large constant is more likely written in hex in the source
+        (_, v) if v > 0xFFFF => format!("== {v:#x}"),
         (_, v) => format!("== {v}"),
     }
 }
@@ -328,6 +330,16 @@ mod tests {
 
     const BOOL: u8 = ty::code(ty::BOOL, 1);
 
+    #[test]
+    fn a_direction_reads_as_the_source_would() {
+        let mut s = Sites::default();
+        let u32_code = ty::code(ty::UINT, 4);
+        s.parse(&format!("1\tS\tf\tx\t0\t1\t{BOOL}\n2\tS\tf\tx\t4,3735928559\t1\t{u32_code}\n"));
+        let (b, n) = (s.get(1).unwrap(), s.get(2).unwrap());
+        assert_eq!((label(b, 0), label(b, OTHERWISE)), ("false".to_string(), "true".to_string()));
+        assert_eq!((label(n, 4), label(n, 0xDEAD_BEEF), label(n, OTHERWISE)), ("== 4".to_string(), "== 0xdeadbeef".to_string(), "otherwise".to_string()));
+    }
+
     fn sites() -> Sites {
         let mut s = Sites::default();
         let lines = [
@@ -344,7 +356,7 @@ mod tests {
     }
 
     fn cov(visited: &[(u64, u64)], symbolic: &[u64]) -> Coverage {
-        Coverage { visited: visited.iter().copied().collect(), symbolic: symbolic.iter().copied().collect() }
+        Coverage { visited: visited.iter().copied().collect(), symbolic: symbolic.iter().copied().collect(), functions: Default::default() }
     }
 
     #[test]

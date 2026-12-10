@@ -1,0 +1,11 @@
+# kfuzz snapshot of check_midpoint: SHA-1 of each input of fuzz/corpus/check_midpoint/, and what it did.
+# Written by `cargo kfuzz explore --record` or `cargo kfuzz ci --accept`; commit it with the corpus.
+2347e3533f781918fc14f07b8e12f1b603e4f54a	ok	2717509997
+2e102601b04b4c7f387f103e91e81acc1be1e569	ok	2077782958
+379dc2b35a0f76121a0fcb7f465331fc58498c66	ok	633071232
+53b7f4dc9593ee8d02769f0eced2a6f97d3afd52	ok	3349728540
+928684cfa9e26309d8321925f12d8237f7b786c7	ok	3944740482
+c10dd283281deaf18110bb966c131cc7c93feaeb	ok	2021
+da39a3ee5e6b4b0d3255bfef95601890afd80709	ok	0
+dbdc77159c727151914fbadeb75aa6bc730ce5f8	ok	1859763794
+e9a56d6f219efe047aa4b0e0f3cab6ee09aa04e9	ok	2177517198

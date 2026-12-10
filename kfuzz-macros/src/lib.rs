@@ -206,15 +206,27 @@ fn expand_harness(args: HarnessArgs, func: ItemFn) -> syn::Result<TokenStream2> 
     // `async fn check_f(..) {}` says that the target is an `async fn`: the harness itself is
     // a plain function, which runs the target to completion on a runtime. The 8 bytes after
     // the arguments seed that runtime's scheduler.
+    // what the target returned goes to the snapshot when outcomes are recorded (`Debug`,
+    // if its type has it: see `kfuzz::outcome::Out`)
+    let record = quote! {
+        {
+            use ::kfuzz::rt::{OutputDebug as _, OutputOpaque as _};
+            (&::kfuzz::rt::Out(&__kfuzz_out)).kfuzz_output();
+        }
+    };
     let run = if func.sig.asyncness.is_some() {
         quote! {
             let __kfuzz_seed = __kfuzz_input.bytes::<8>();
             ::kfuzz::rt::block_on(__kfuzz_seed, async move {
-                let _ = #target(#(#idents),*).await;
+                let __kfuzz_out = #target(#(#idents),*).await;
+                #record
             });
         }
     } else {
-        quote!(let _ = #target(#(#idents),*);)
+        quote! {
+            let __kfuzz_out = #target(#(#idents),*);
+            #record
+        }
     };
 
     // path::to::f  ->  path::to::__kfuzz_pre_f
