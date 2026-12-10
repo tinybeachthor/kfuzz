@@ -78,9 +78,77 @@ pub fn float_affine(x: f64) -> bool {
     x * 3.0 - 1.5 == 4.5
 }
 
+/// A float through a function the concolic replay cannot follow (`sqrt` is a call it
+/// does not model): Z3 sees no input in the comparison, and the fast build's hooks see
+/// no float comparison at all. The gradient stage reads its operands from the MIR trace
+/// and descends the distance between them (`x` must be exactly 16).
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn root(x: f64) -> bool {
+    x.sqrt() * 3.0 == 12.0
+}
+
 /// Three nested conditions, each on a differently transformed field: reaching the bug
 /// takes the right value for each, in turn.
 #[kfuzz::contract(ensures(|bug: &bool| !*bug))]
 pub fn nested(a: u8, b: u8, c: u16) -> bool {
     a == 0x41 && b.wrapping_add(a) == 0x7F && c.wrapping_mul(3) == 0x1234
+}
+
+/// One of `dispatch`'s eight ladders: each rung is an affine check on the next field
+/// (`v[i] * K + C == T`), reachable only from the rung before; it returns how many
+/// rungs the input climbed. A solver climbs one rung per run.
+macro_rules! ladder {
+    ($name:ident, $k:expr) => {
+        #[inline(never)]
+        pub fn $name(v: &[u32; 6]) -> u32 {
+            let rung = |i: usize| v[i].wrapping_mul(0x9E37_79B1).wrapping_add($k * (i as u32 + 1)) == 0x0BAD_F00D ^ $k;
+            let mut depth = 0;
+            if rung(0) {
+                depth += 1;
+                if rung(1) {
+                    depth += 1;
+                    if rung(2) {
+                        depth += 1;
+                        if rung(3) {
+                            depth += 1;
+                            if rung(4) {
+                                depth += 1;
+                                if rung(5) {
+                                    depth += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            depth
+        }
+    };
+}
+
+ladder!(ladder_0, 0x1111);
+ladder!(ladder_1, 0x2222);
+ladder!(ladder_2, 0x3333);
+ladder!(ladder_3, 0x4444);
+ladder!(ladder_4, 0x5555);
+ladder!(ladder_5, 0x6666);
+ladder!(ladder_6, 0x7777);
+ladder!(ladder_7, 0x8888);
+
+/// A selector picks one of eight ladders of six affine checks; the bug is the top of
+/// `ladder_7`. Every rung of every ladder is new coverage, so an undirected search
+/// climbs all eight (48 solves); steered to `ladder_7`, as `cargo kfuzz ci` steers to
+/// the functions a change touched, it can climb that one first (6).
+#[kfuzz::contract(ensures(|bug: &bool| !*bug))]
+pub fn dispatch(sel: u8, v: [u32; 6]) -> bool {
+    match sel % 8 {
+        0 => ladder_0(&v) == 7,
+        1 => ladder_1(&v) == 7,
+        2 => ladder_2(&v) == 7,
+        3 => ladder_3(&v) == 7,
+        4 => ladder_4(&v) == 7,
+        5 => ladder_5(&v) == 7,
+        6 => ladder_6(&v) == 7,
+        _ => ladder_7(&v) == 6,
+    }
 }

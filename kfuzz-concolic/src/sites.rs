@@ -90,6 +90,21 @@ pub fn functions(dir: &Path, krate: &str) -> HashMap<u64, Function> {
     std::fs::read_to_string(dir.join(format!("{krate}.tsv"))).map(|t| parse_functions(&t)).unwrap_or_default()
 }
 
+/// The functions of every inventory in `dir`, by id.
+pub fn all_functions(dir: &Path) -> HashMap<u64, Function> {
+    let mut out = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "tsv") {
+                if let Ok(t) = std::fs::read_to_string(e.path()) {
+                    out.extend(parse_functions(&t));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_functions(text: &str) -> HashMap<u64, Function> {
     let mut out = HashMap::new();
     for line in text.lines() {

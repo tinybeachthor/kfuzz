@@ -198,3 +198,27 @@ fn a_trace_replays_to_the_decisions_of_the_source() {
     let sites = Sites::load(&b.inventory);
     assert!(an.constraints.iter().any(|c| sites.get(c.loc).is_some_and(|s| s.func.contains("affine"))), "the affine comparison is among the decisions");
 }
+
+/// The inventory's call graph: direct calls, an `async fn` to the coroutine it creates,
+/// and a poll of that coroutine to its body.
+#[test]
+fn the_inventory_has_the_call_graph() {
+    if !have_rustc_dev() {
+        eprintln!("needs a nightly with rustc-dev: skipping");
+        return;
+    }
+    let b = built();
+    let graph = kfuzz_concolic::callgraph::CallGraph::load(&b.inventory);
+    let one = |name: &str| -> u64 {
+        let ids = graph.ids_of(name);
+        assert_eq!(ids.len(), 1, "{name}: {ids:x?}");
+        ids[0]
+    };
+    let d = graph.distances(&[one("add_k")].into());
+    assert_eq!((d.get(&one("add_k")), d.get(&one("calls")), d.get(&one("run"))), (Some(&0), Some(&1), Some(&2)));
+    assert_eq!(d.get(&one("affine")), None, "affine calls nothing that leads there");
+    // `widen` creates the coroutine; `coroutine` polls it, a `Future::poll` that resolves
+    // to the coroutine's body
+    let d = graph.distances(&[one("widen::{closure#0}")].into());
+    assert_eq!((d.get(&one("widen")), d.get(&one("coroutine")), d.get(&one("run"))), (Some(&1), Some(&1), Some(&2)));
+}

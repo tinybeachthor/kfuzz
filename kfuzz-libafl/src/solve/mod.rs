@@ -180,9 +180,30 @@ impl Outcome {
     }
 }
 
+/// Zero bytes appended to an input whose own bytes do not move the target.
+pub const PAD: usize = 8;
+
 /// Tries to make the comparison `key` equal, starting from `input`, within
 /// `max_execs` executions of the program.
+///
+/// When no byte of the input moves the target's operands, or its last byte does, the
+/// input is tried once more with [`PAD`] zero bytes appended, if the program does the
+/// same with them: kfuzz's decoder reads zeros past the end, so a short input can reach
+/// a comparison on a field it has no bytes for, or only some of them, and only bytes
+/// that exist can be changed.
 pub fn solve_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: usize) -> Outcome {
+    solve(probe, input, key, max_execs, false)
+}
+
+/// [`solve_target`] for operands that are an order rather than numbers computed by
+/// arithmetic (floats mapped through `kfuzz_concolic::floats::ordered`). Flipping an
+/// exponent bit moves a float by orders of magnitude, so it can look hash-like or rugged
+/// where it is monotone: such a target is descended all the same, on the whole budget.
+pub fn solve_ordered_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: usize) -> Outcome {
+    solve(probe, input, key, max_execs, true)
+}
+
+fn solve<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: usize, ordered: bool) -> Outcome {
     let mut meter = Meter::new(probe, max_execs);
     let off = |meter: &Meter<'_, P>, reason, landscape| Outcome::HandedOff { reason, landscape, execs: meter.used, progress: (0, 0) };
 
@@ -193,16 +214,30 @@ pub fn solve_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: 
     }
     let path = base.path_to(key).unwrap_or_default();
 
-    let inf = influence::probe(&mut meter, input, key, &base_cmp, &path);
-    if inf.bytes.is_empty() {
-        let reason = if inf.path_changed { Reason::TargetGone } else { Reason::NoInfluence };
-        return off(&meter, reason, None);
+    let mut inf = influence::probe(&mut meter, input, key, &base_cmp, &path);
+    let mut padded = Vec::new();
+    let cut_off = inf.bytes.contains(&input.len().wrapping_sub(1)) && (ordered || !matches!(classify::classify(&inf, &base_cmp), Landscape::HashLike));
+    if inf.bytes.is_empty() || cut_off {
+        let longer = [input, &[0; PAD]].concat();
+        let same = meter.run(&longer).is_some_and(|e| e.get(key) == Some(&base_cmp) && e.path_to(key).as_deref() == Some(&path[..]));
+        if same {
+            let more = influence::probe(&mut meter, &longer, key, &base_cmp, &path);
+            if more.bytes.len() > inf.bytes.len() {
+                (inf, padded) = (more, longer);
+            }
+        }
+        if inf.bytes.is_empty() {
+            let reason = if inf.path_changed { Reason::TargetGone } else { Reason::NoInfluence };
+            return off(&meter, reason, None);
+        }
     }
+    let input = if padded.is_empty() { input } else { &padded[..] };
     let landscape = classify::classify(&inf, &base_cmp);
 
     let target = descend::Target { key, path: &path, bytes: &inf.bytes };
     let solved = |meter: &Meter<'_, P>, input: Vec<u8>, how| Outcome::Solved { input, how, execs: meter.used };
     match &landscape {
+        Landscape::HashLike | Landscape::Rugged if ordered => finish(&mut meter, input, &target, descend::Metric::Distance, usize::MAX, landscape),
         Landscape::HashLike => off(&meter, Reason::HashLike, Some(landscape)),
         Landscape::Linear { coeffs } => {
             if let Some(hit) = descend::linear_solve(&mut meter, input, &target, &base_cmp, coeffs) {
@@ -220,11 +255,38 @@ pub fn solve_target<P: Probe>(probe: &mut P, input: &[u8], key: Key, max_execs: 
     }
 }
 
+/// Descents started again from where one got stuck, at most.
+const RESTARTS: usize = 3;
+
+/// Descends; when that gets closer but stops, probes again which bytes move the
+/// operands where it stopped and, if there are new ones, descends from there. The
+/// bytes that matter can change on the way: at a NaN only the sign bit moves the
+/// operand, at a finite value every byte of the float does. `cap` is for all of it.
 fn finish<P: Probe>(meter: &mut Meter<'_, P>, input: &[u8], target: &descend::Target<'_>, metric: descend::Metric, cap: usize, landscape: Landscape) -> Outcome {
-    match descend::descend(meter, input, target, metric, cap) {
-        descend::Result::Solved(hit) => Outcome::Solved { input: hit.input, how: if hit.coverage { How::Coverage } else { How::Descent }, execs: meter.used },
-        descend::Result::Stuck { reason, start, best } => Outcome::HandedOff { reason, landscape: Some(landscape), execs: meter.used, progress: (start, best) },
+    let started = meter.used;
+    let (mut input, mut bytes) = (input.to_vec(), target.bytes.to_vec());
+    let mut first = None;
+    for round in 0..=RESTARTS {
+        let t = descend::Target { key: target.key, path: target.path, bytes: &bytes };
+        match descend::descend(meter, &input, &t, metric, cap.saturating_sub(meter.used - started)) {
+            descend::Result::Solved(hit) => return Outcome::Solved { input: hit.input, how: if hit.coverage { How::Coverage } else { How::Descent }, execs: meter.used },
+            descend::Result::Stuck { reason, start, best, at } => {
+                let start = *first.get_or_insert(start);
+                if reason == Reason::LocalMinimum && best < start && round < RESTARTS {
+                    let here = meter.run(&at).and_then(|e| e.get(target.key).copied());
+                    if let Some(here) = here {
+                        let inf = influence::probe(meter, &at, target.key, &here, target.path);
+                        if inf.bytes.iter().any(|b| !bytes.contains(b)) {
+                            (input, bytes) = (at, inf.bytes);
+                            continue;
+                        }
+                    }
+                }
+                return Outcome::HandedOff { reason, landscape: Some(landscape), execs: meter.used, progress: (start, best) };
+            }
+        }
     }
+    unreachable!("the last round returns")
 }
 
 #[cfg(test)]

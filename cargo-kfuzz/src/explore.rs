@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use kfuzz_concolic::closure::{self, Report};
+use kfuzz_concolic::callgraph;
+use kfuzz_concolic::closure::{self, Reason, Report};
 use kfuzz_concolic::coverage::{self, Coverage};
 use kfuzz_concolic::memory::Memory;
 use kfuzz_concolic::replay::replay;
@@ -97,6 +98,33 @@ pub struct Plan {
     /// Cut the corpus down to the inputs that keep its coverage, deleting the others.
     pub minimize: bool,
     pub budget: Duration,
+    /// What the engine is steered towards.
+    pub steer: Steer,
+}
+
+/// The functions the engine steers towards (`-focus`): it fuzzes more often the corpus
+/// entries that get close to them in the call graph, and asks Z3 about them first.
+#[derive(Debug, Clone)]
+pub enum Steer {
+    /// Before each round, the functions with a branch direction the search may still
+    /// take (see [`frontier`]).
+    Frontier,
+    /// These functions (`ci`: the ones the change touched).
+    Functions(BTreeSet<u64>),
+}
+
+/// The functions of the crate with a branch direction the search may still take: never
+/// reached, not asked about, or one Z3 has not settled (timeouts, answers that did not
+/// work). Unsat and input-independent directions are not worth steering to.
+pub fn frontier(ctx: &Ctx, cov: &Coverage, mem: &Memory) -> BTreeSet<u64> {
+    let report = closure::report(&ctx.mine, cov, mem);
+    let open: HashSet<&str> = report
+        .functions
+        .iter()
+        .filter(|f| f.open.iter().any(|o| matches!(o.reason, Reason::FunctionNeverReached | Reason::NeverReached | Reason::NotAsked | Reason::Timeout { .. } | Reason::SolvedNotTaken { .. })))
+        .map(|f| f.name.as_str())
+        .collect();
+    ctx.functions.iter().filter(|(_, f)| open.contains(f.name.as_str())).map(|(id, _)| *id).collect()
 }
 
 /// What `explore` and `ci` both need first: z3, both builds of the targets, and the
@@ -146,7 +174,7 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
         &jobs,
         workers,
         &|job, say| {
-            let plan = Plan { corpus: absolute(&corpus_dir(o, &job.name))?, state: state.clone(), log: "explore", minimize: !o.keep_corpus, budget };
+            let plan = Plan { corpus: absolute(&corpus_dir(o, &job.name))?, state: state.clone(), log: "explore", minimize: !o.keep_corpus, budget, steer: Steer::Frontier };
             explore_one(o, &ctx, job, &plan, say)
         },
         &|r: &Explored| r.head(),
@@ -222,13 +250,28 @@ pub fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, plan: &Plan, say: &mut dy
     let mut summary = Vec::new();
     // what the crashing inputs cover (they are not in the corpus)
     let mut crashing = Coverage::default();
+    let graph = callgraph::CallGraph::load(&inventory_dir(&ctx.root));
     let stop = loop {
         let left = budget.saturating_sub(started.elapsed()).as_secs();
         if left == 0 {
             break Stop::Budget;
         }
         rounds += 1;
+        let covered = union(&entries);
+        let targets = match &plan.steer {
+            Steer::Functions(f) => f.clone(),
+            Steer::Frontier => frontier(ctx, &covered, &Memory::load(&memory_file)),
+        };
+        // only what this harness can get to: the open functions are the whole crate's
+        let targets = graph.within_reach(&covered.functions, &targets);
         let mut cmd = Command::new(libafl_bin(&ctx.root, &job.name));
+        // steering towards every function is not steering
+        if !targets.is_empty() && targets.len() < ctx.functions.len() {
+            let focus_file = dir.join("focus.txt");
+            let named: Vec<(u64, String)> = targets.iter().map(|id| (*id, ctx.functions.get(id).map_or_else(String::new, |f| f.name.clone()))).collect();
+            fs::write(&focus_file, callgraph::render_targets(&named)).map_err(|e| format!("write {}: {e}", focus_file.display()))?;
+            cmd.arg(format!("-focus={}", focus_file.display()));
+        }
         cmd.args(["-concolic=1", "-fixpoint=1"])
             .arg(format!("-concolic_state={}", memory_file.display()))
             .arg(format!("-max_total_time={left}"))

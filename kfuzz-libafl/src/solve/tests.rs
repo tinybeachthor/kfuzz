@@ -21,6 +21,69 @@ fn solved_input(o: &Outcome) -> &[u8] {
 
 // ---- linear ------------------------------------------------------------------------
 
+/// A field past the end of a short input reads as zeros, as kfuzz's decoder does.
+fn past_the_end_program(input: &[u8], r: &mut Rec) {
+    if le(input, 0, 1) == 0x41 {
+        r.cmp(2, 2, le(input, 2, 2).wrapping_mul(3) & 0xFFFF, 0x1234);
+    }
+}
+
+#[test]
+fn a_field_the_input_has_no_bytes_for_is_solved_after_padding() {
+    let mut p = synth(past_the_end_program);
+    let out = solve_target(&mut p, &[0x41, 0], k(2, 0), 500);
+    let input = solved_input(&out);
+    assert!(input.len() > 2, "{input:?}");
+    check_equal(past_the_end_program, input, k(2, 0));
+    // padding that changes what the program does is not used
+    let changes = |input: &[u8], r: &mut Rec| {
+        if input.len() <= 2 && le(input, 0, 1) == 0x41 {
+            r.cmp(3, 2, le(input, 2, 2), 0x1234);
+        }
+    };
+    let out = solve_target(&mut synth(changes), &[0x41, 0], k(3, 0), 500);
+    assert!(!out.solved(), "{out:?}");
+}
+
+#[test]
+fn a_field_cut_off_by_the_end_of_the_input_is_solved_after_padding() {
+    // two of the four bytes exist: no value of them alone is MAGIC
+    let mut p = synth(magic_program);
+    let out = solve_target(&mut p, &[1, 2], k(1, 0), 500);
+    let input = solved_input(&out);
+    check_equal(magic_program, input, k(1, 0));
+}
+
+/// `x.sqrt() * 3.0 == 12.0` on an `f64` field, its operands through the float order
+/// (as the float probe reports them).
+fn root_program(input: &[u8], r: &mut Rec) {
+    let x = f64::from_bits(le(input, 0, 8));
+    let o = |f: f64| kfuzz_concolic::floats::ordered(f.to_bits(), 8);
+    r.cmp(4, 8, o(x.sqrt() * 3.0), o(12.0));
+}
+
+#[test]
+fn descent_crosses_flat_ground_from_nan_to_the_root() {
+    // negative: the square root is NaN, and so is every value near it
+    let start = (-5.25f64).to_le_bytes();
+    let mut p = synth(root_program);
+    let out = solve_ordered_target(&mut p, &start, k(4, 0), 2000);
+    let input = solved_input(&out);
+    check_equal(root_program, input, k(4, 0));
+    // from many starts, each a different landscape at first sight
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut solved = 0;
+    for _ in 0..20 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        if solve_ordered_target(&mut synth(root_program), &rng.to_le_bytes(), k(4, 0), 2000).solved() {
+            solved += 1;
+        }
+    }
+    assert!(solved >= 18, "{solved} of 20 random starts solved");
+}
+
 fn magic_program(input: &[u8], r: &mut Rec) {
     r.cmp(1, 4, le(input, 0, 4), MAGIC);
 }

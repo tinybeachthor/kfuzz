@@ -100,6 +100,7 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
     // the function's whole extent, for `cargo kfuzz ci` to tell which functions a diff touched
     let span = tcx.sess.source_map().span_to_diagnostic_string(body.span.source_callsite());
     inventory(tcx, format!("{:x}\tF\t{}\t{span}", fn_id(tcx, def_id.to_def_id()), tcx.def_path_str(def_id.to_def_id())));
+    call_graph(tcx, def_id.to_def_id(), orig);
     let unit = {
         let mut decls = decls;
         let unit = decls.push(LocalDecl::new(tcx.types.unit, body.span));
@@ -125,9 +126,52 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
     Some(body)
 }
 
+/// What `def_id` calls, and the closures and coroutines it creates (whose bodies it most
+/// likely runs, through `std` or an executor), as `C` lines: the call graph that
+/// `explore` and `ci` steer the fuzzer by. A trait method is resolved to its
+/// implementation where the types say which one it is (a closure called through
+/// `Fn::call`, a trait impl); calls through `dyn` or a generic parameter are not.
+fn call_graph<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) {
+    let caller = fn_id(tcx, def_id);
+    let env = ty::TypingEnv::post_analysis(tcx, def_id);
+    let mut callees = std::collections::BTreeSet::new();
+    for data in body.basic_blocks.iter() {
+        for st in &data.statements {
+            if let StatementKind::Assign(b) = &st.kind {
+                if let Rvalue::Aggregate(kind, _) = &b.1 {
+                    if let AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) | AggregateKind::CoroutineClosure(id, _) = **kind {
+                        callees.insert(fn_id(tcx, id));
+                    }
+                }
+            }
+        }
+        let Some(Terminator { kind: TerminatorKind::Call { func, .. }, .. }) = &data.terminator else { continue };
+        let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() else { continue };
+        let args = args.skip_binder();
+        let callee = if tcx.trait_of_assoc(id).is_none() {
+            Some(id)
+        } else {
+            match ty::Instance::try_resolve(tcx, env, id, args) {
+                Ok(Some(inst)) => match inst.def {
+                    ty::InstanceKind::Item(d) => Some(d),
+                    // `FnOnce::call_once` on a closure: the closure's body
+                    _ => args.types().next().and_then(|t| if let TyKind::Closure(c, _) = t.kind() { Some(*c) } else { None }),
+                },
+                _ => None,
+            }
+        };
+        if let Some(c) = callee {
+            callees.insert(fn_id(tcx, c));
+        }
+    }
+    for c in callees.into_iter().filter(|&c| c != caller) {
+        inventory(tcx, format!("{caller:x}\tC\t{c:x}"));
+    }
+}
+
 /// One line per branch site of the crate, for `kfuzz-concolic` to learn the alternatives
-/// of a `switchInt` and the source line of a site, and one per instrumented function
-/// (`F`: its id, name and whole span). The file is `<crate>.tsv`, or `<crate>.bin.tsv` for
+/// of a `switchInt` and the source line of a site, one per instrumented function (`F`:
+/// its id, name and whole span), and one per call edge (`C`: caller and callee ids). The file is `<crate>.tsv`, or `<crate>.bin.tsv` for
 /// a crate with a `main`: a package's `src/main.rs` has the same crate name as its
 /// `src/lib.rs`, and would replace the library's inventory.
 fn inventory(tcx: TyCtxt<'_>, line: String) {

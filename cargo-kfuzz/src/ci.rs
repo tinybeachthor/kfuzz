@@ -29,7 +29,7 @@ use kfuzz_concolic::memory::Memory;
 use kfuzz_concolic::sites::{Function, Sites};
 use serde_json::{json, Value};
 
-use crate::explore::{self, Ctx, Explored, Plan, Stop};
+use crate::explore::{self, Ctx, Explored, Plan, Steer, Stop};
 use crate::snapshot::{self, Change};
 use crate::{absolute, auto, concolic_bin, corpus_dir, libafl_bin, run_jobs, state_dir, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
 
@@ -143,7 +143,7 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
                 // a copy: what the rounds add is not the committed corpus's business
                 let corpus = state.join("corpus").join(&job.name);
                 copy_dir(&absolute(&corpus_dir(o, &job.name))?, &corpus)?;
-                let plan = Plan { corpus, state: state.join("explore"), log: "ci", minimize: false, budget };
+                let plan = Plan { corpus, state: state.join("explore"), log: "ci", minimize: false, budget, steer: Steer::Functions(changed.clone()) };
                 explore::explore_one(o, &ctx, job, &plan, say)
             },
             &|r: &Explored| r.head(),

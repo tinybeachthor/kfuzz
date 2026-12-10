@@ -553,6 +553,7 @@ dependencies = [
 name = "kfuzz-libafl"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "kfuzz-concolic",
  "kfuzz-sym",
  "libafl",

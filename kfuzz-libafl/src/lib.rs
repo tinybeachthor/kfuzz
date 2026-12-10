@@ -16,8 +16,10 @@ pub mod cli;
 pub mod concolic;
 mod engine;
 pub mod files;
+pub mod focus;
 pub mod gradient;
 pub mod narrow;
+pub mod ordered;
 pub mod plateau;
 pub mod solve;
 

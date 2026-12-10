@@ -21,7 +21,6 @@ use libafl::{
     monitors::SimpleMonitor,
     mutators::{havoc_mutations, HavocScheduledMutator, I2SRandReplace},
     observers::{CanTrack, HitcountsMapObserver, StdMapObserver},
-    schedulers::QueueScheduler,
     stages::{ShadowTracingStage, StdMutationalStage},
     state::{HasCorpus, HasExecutions, HasMaxSize, HasRand, HasSolutions, StdState},
     Error,
@@ -37,6 +36,7 @@ use libafl_targets::{extra_counters, CmpLogObserver};
 use crate::cli::{self, Options};
 use crate::concolic::{self, ConcolicStage};
 use crate::files;
+use crate::focus::{self, FocusScheduler};
 use crate::gradient::{self, GradientStage};
 use crate::narrow::NarrowCmps;
 use crate::plateau::{self, Plateau};
@@ -235,7 +235,9 @@ where
         process::exit(EXIT_CRASH);
     }
 
-    let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
+    // before the corpus is loaded: the scheduler weighs each entry as it is added
+    focus::init(o.focus.as_deref());
+    let mut fuzzer = StdFuzzer::new(FocusScheduler::new(), feedback, objective);
     let mut harness_fn = |input: &BytesInput| {
         let t = input.target_bytes();
         harness(t.as_ref());
@@ -284,7 +286,7 @@ where
         ShadowTracingStage::new(),
         NarrowCmps,
         StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))),
-        GradientStage::new(o.gradient),
+        GradientStage::new(o.gradient, o.ordered),
         ConcolicStage::new(o.concolic),
         StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations())),
     );

@@ -39,6 +39,7 @@ use libafl::{
 };
 use libafl_bolts::Named;
 
+use crate::focus;
 use crate::plateau::{self, Solver as Which};
 
 /// Questions asked of Z3 per corpus entry.
@@ -204,8 +205,12 @@ impl ConcolicStage {
         });
         let plan = memory(|m| {
             m.covered.extend(an.visited.iter().copied());
-            solve::plan(&an, &|loc, dir| m.covered.contains(&(loc, dir)) || m.outcomes.get(&(loc, dir)).is_some_and(|o| o.asked >= MAX_ATTEMPTS), MAX_QUERIES)
+            solve::plan(&an, &|loc, dir| m.covered.contains(&(loc, dir)) || m.outcomes.get(&(loc, dir)).is_some_and(|o| o.asked >= MAX_ATTEMPTS), usize::MAX)
         });
+        // with a focus, the branches of the functions nearest to it first
+        let mut plan = plan;
+        focus::order(&mut plan, |q| self.sites.get(an.constraints[q.k].loc).and_then(|s| focus::get()?.of_function_named(&s.func)));
+        plan.truncate(MAX_QUERIES);
         if plan.is_empty() {
             return Vec::new();
         }

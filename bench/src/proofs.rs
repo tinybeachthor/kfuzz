@@ -24,5 +24,11 @@ fn check_product(a: u16, b: u16) {}
 #[kfuzz::harness(crate::float_affine)]
 fn check_float(x: f64) {}
 
+#[kfuzz::harness(crate::root)]
+fn check_root(x: f64) {}
+
 #[kfuzz::harness(crate::nested)]
 fn check_nested(a: u8, b: u8, c: u16) {}
+
+#[kfuzz::harness(crate::dispatch)]
+fn check_dispatch(sel: u8, v: [u32; 6]) {}

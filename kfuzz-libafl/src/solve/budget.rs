@@ -3,7 +3,9 @@
 //! Each stuck comparison is a bandit arm. Its reward is how much closer to equal the
 //! last attempts got it, per execution; arms that improve get pulled more, arms that
 //! stall fade out without a hard cutoff (their exploration bonus shrinks as the total
-//! grows), and arms that are solved or handed off are retired.
+//! grows), and arms that are solved or handed off are retired. Untried arms come
+//! first, the most recently added first: a comparison no earlier input reached is the
+//! frontier, usually opened by the last solve.
 
 use std::collections::HashMap;
 
@@ -15,12 +17,15 @@ struct Arm {
     /// Moving average of relative loss improvement per 100 executions, in 0..=1.
     reward: f64,
     done: bool,
+    /// When it was added: newer untried arms are picked first.
+    seq: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct Bandit {
     arms: HashMap<Key, Arm>,
     total: u64,
+    added: u64,
 }
 
 /// How much weight the exploration term gets against the reward.
@@ -30,7 +35,11 @@ const ALPHA: f64 = 0.5;
 
 impl Bandit {
     pub fn add(&mut self, key: Key) {
-        self.arms.entry(key).or_insert(Arm { pulls: 0, reward: 0.0, done: false });
+        let seq = self.added;
+        if let std::collections::hash_map::Entry::Vacant(e) = self.arms.entry(key) {
+            e.insert(Arm { pulls: 0, reward: 0.0, done: false, seq });
+            self.added += 1;
+        }
     }
 
     pub fn contains(&self, key: Key) -> bool {
@@ -39,6 +48,11 @@ impl Bandit {
 
     pub fn pulls(&self, key: Key) -> u32 {
         self.arms.get(&key).map_or(0, |a| a.pulls)
+    }
+
+    /// Arms not retired yet.
+    pub fn live(&self) -> usize {
+        self.arms.values().filter(|a| !a.done).count()
     }
 
     pub fn retire(&mut self, key: Key) {
@@ -56,7 +70,7 @@ impl Bandit {
     /// input actually reaches).
     pub fn pick_where(&self, allowed: impl Fn(Key) -> bool) -> Option<Key> {
         let live = || self.arms.iter().filter(|(k, a)| !a.done && allowed(**k));
-        if let Some((k, _)) = live().filter(|(_, a)| a.pulls == 0).min_by_key(|(k, _)| **k) {
+        if let Some((k, _)) = live().filter(|(_, a)| a.pulls == 0).max_by_key(|(k, a)| (a.seq, std::cmp::Reverse(**k))) {
             return Some(*k);
         }
         let ln = (self.total.max(2) as f64).ln();
@@ -87,15 +101,17 @@ mod tests {
     }
 
     #[test]
-    fn untried_arms_come_first_in_a_fixed_order() {
+    fn untried_arms_come_first_the_newest_first() {
         let mut b = Bandit::default();
         for s in [3, 1, 2] {
             b.add(key(s));
         }
-        assert_eq!(b.pick(), Some(key(1)));
-        b.record(key(1), 100, 100, 10);
+        // adding an arm again does not make it new
+        b.add(key(3));
         assert_eq!(b.pick(), Some(key(2)));
         b.record(key(2), 100, 100, 10);
+        assert_eq!(b.pick(), Some(key(1)));
+        b.record(key(1), 100, 100, 10);
         assert_eq!(b.pick(), Some(key(3)));
     }
 
@@ -105,7 +121,7 @@ mod tests {
         for s in 1..=3 {
             b.add(key(s));
         }
-        assert_eq!(b.pick_where(|k| k.site >= 2), Some(key(2)));
+        assert_eq!(b.pick_where(|k| k.site <= 2), Some(key(2)));
         assert_eq!(b.pick_where(|k| k.site > 3), None);
     }
 
