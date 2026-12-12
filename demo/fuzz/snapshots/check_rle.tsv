@@ -1,0 +1,5 @@
+# kfuzz snapshot of check_rle: SHA-1 of each input of fuzz/corpus/check_rle/, and what it did.
+# Written by `cargo kfuzz explore --record` or `cargo kfuzz ci --accept`; commit it with the corpus.
+3513fa1006aa08c02a3d6c352f51087978573b98	ok	379
+8e8e0ce37e45ffbd2081029ca1697c32a5b22279	ok	171
+da39a3ee5e6b4b0d3255bfef95601890afd80709	ok	0

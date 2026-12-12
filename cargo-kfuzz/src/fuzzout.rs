@@ -26,7 +26,7 @@ impl Kind {
 pub fn classify(success: bool, timed_out: bool, output: &str) -> Kind {
     if success {
         Kind::Clean
-    } else if !timed_out && (output.contains("Failing input:") || output.contains("ERROR: libFuzzer")) {
+    } else if !timed_out && (output.contains("Failing input:") || output.contains("ERROR: libFuzzer") || output.contains("Test unit written to")) {
         Kind::Crash
     } else {
         Kind::Failed
@@ -53,6 +53,9 @@ pub fn summarize(kind: Kind, output: &str) -> Vec<String> {
                 // cargo-fuzz leaves a blank line between the heading and the path
                 let path = lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty());
                 out.extend(path.map(|p| format!("failing input: {p}")));
+            } else if let Some(p) = lines.iter().find_map(|l| l.trim().strip_prefix("Test unit written to ")) {
+                // libFuzzer itself, and kfuzz-libafl, which has no cargo-fuzz around it
+                out.push(format!("failing input: {p}"));
             }
         }
         Kind::Failed => {
@@ -111,6 +114,15 @@ Error: Fuzz target exited with exit status: 77
         let s = summarize(Kind::Crash, "==1== ERROR: libFuzzer: out-of-memory (used: 2049Mb)\nFailing input:\n\tfuzz/artifacts/h/oom-1\n");
         assert_eq!(s[0], "==1== ERROR: libFuzzer: out-of-memory (used: 2049Mb)");
         assert_eq!(s[1], "failing input: fuzz/artifacts/h/oom-1");
+    }
+
+    #[test]
+    fn a_crash_from_kfuzz_libafl_is_recognised_and_summarized() {
+        let out = "thread 'main' (7) panicked at /w/demo/src/lib.rs:17:1:\nkfuzz: postcondition of `f` violated: x\n==kfuzz-libafl== ERROR: the harness failed\nTest unit written to /w/fuzz/artifacts/h/crash-abc\n";
+        assert_eq!(classify(false, false, out), Kind::Crash);
+        let s = summarize(Kind::Crash, out);
+        assert_eq!(s.last().map(String::as_str), Some("failing input: /w/fuzz/artifacts/h/crash-abc"));
+        assert_eq!(s[0], "thread 'main' (7) panicked at /w/demo/src/lib.rs:17:1:");
     }
 
     #[test]

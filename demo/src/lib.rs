@@ -1,17 +1,15 @@
-//! Three functions, one per triage bucket.
+//! Three functions with different kinds of bugs (or none).
 
 pub mod proofs;
 
-/// Bucket 1: proved. Kani should discharge this in seconds, and callers can
-/// then use `stub_verified(midpoint)`.
+/// No bug: the fuzzer should run clean on this.
 #[kfuzz::contract(ensures(|r: &u32| *r >= a.min(b) && *r <= a.max(b)))]
 pub fn midpoint(a: u32, b: u32) -> u32 {
     a.min(b) + (a.max(b) - a.min(b)) / 2
 }
 
-/// Bucket 2: counterexample. The bug sits behind a 32-bit magic value plus a
-/// flag combination. That's trivial for the solver and slow for blind mutation,
-/// so Kani's playback becomes the first seed in the fuzz corpus.
+/// The bug sits behind a 32-bit magic value plus a flag combination: slow for
+/// blind mutation, quick for a comparison-aware fuzzer.
 ///
 /// Header layout: magic (4 bytes LE), version, flags, length (2 bytes LE).
 #[kfuzz::contract(ensures(|r: &Option<usize>| r.map_or(true, |n| n <= 64)))]
@@ -32,9 +30,8 @@ pub fn header_payload_len(h: [u8; 8]) -> Option<usize> {
     if len > 64 { None } else { Some(len) }
 }
 
-/// Bucket 3: inconclusive. Up to 16 x 255 inner iterations makes full unwinding
-/// expensive, so a short Kani budget should time out. The bug, though, is shallow
-/// for a fuzzer: any input whose counts sum past 512 hits it.
+/// Loops up to 16 x 255 times. The bug is shallow for a fuzzer: any input whose
+/// counts sum past 512 hits it.
 #[kfuzz::contract(ensures(|n: &usize| *n <= 512))]
 pub fn rle_decoded_len(data: [u8; 32]) -> usize {
     let mut out = [0u8; 512];

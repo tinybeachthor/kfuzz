@@ -1,0 +1,9 @@
+# Written by `cargo kfuzz init`: name, function, expected panics (1/0)
+auto_ladder_0	ladder_0	0
+auto_ladder_1	ladder_1	0
+auto_ladder_2	ladder_2	0
+auto_ladder_3	ladder_3	0
+auto_ladder_4	ladder_4	0
+auto_ladder_5	ladder_5	0
+auto_ladder_6	ladder_6	0
+auto_ladder_7	ladder_7	0

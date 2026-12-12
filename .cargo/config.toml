@@ -1,0 +1,5 @@
+# kfuzz's async runtime seeds Tokio's scheduler (`rt::block_on`), which is a Tokio API
+# behind `--cfg tokio_unstable`. The generated fuzz crates set the same flag; this makes
+# `cargo test` in this workspace exercise it too.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

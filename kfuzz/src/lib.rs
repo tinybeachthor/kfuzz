@@ -1,17 +1,19 @@
 //! kfuzz runtime.
 //!
-//! One harness, two engines:
-//! - under `cfg(kani)` the macros emit Kani contracts and a `proof_for_contract` harness;
-//! - everywhere else they emit runtime contract checks and a fuzz entry point that
-//!   decodes the fuzz input with the same byte layout Kani's concrete playback uses,
-//!   so solver-generated inputs can be dropped straight into the fuzz corpus.
+//! The macros emit runtime contract checks (`requires` filters inputs, `ensures` is
+//! an oracle) and a fuzz entry point that decodes the fuzz input into the target's
+//! arguments, in parameter order, using the byte layout documented on [`Arbitrary`].
 
 #[cfg(feature = "macros")]
-pub use kfuzz_macros::{contract, harness};
+pub use kfuzz_macros::{contract, harness, Arbitrary};
 
 mod arbitrary;
 mod input;
+pub mod outcome;
 pub mod rt;
 
-pub use arbitrary::Arbitrary;
+#[cfg(feature = "concolic")]
+pub mod concolic;
+
+pub use arbitrary::{length, Arbitrary, MAX_LEN};
 pub use input::Input;

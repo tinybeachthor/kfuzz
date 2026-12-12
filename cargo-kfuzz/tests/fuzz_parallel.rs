@@ -38,20 +38,20 @@ struct Project {
 }
 
 impl Project {
-    /// A crate root with a triage table listing `names` (all inconclusive) and the fake fuzzer.
+    /// A crate root with one `#[kfuzz::harness]` per name in `names`, and the fake fuzzer.
     fn new(test: &str, names: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!("kfuzz-it-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".kfuzz")).unwrap();
-        let rows: String = names.iter().map(|n| format!("{n}\tinconclusive\ttimeout\n")).collect();
-        fs::write(root.join(".kfuzz/triage.tsv"), rows).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let src: String = names.iter().map(|n| format!("#[kfuzz::harness(crate::f)]\nfn {n}() {{}}\n")).collect();
+        fs::write(root.join("src/proofs.rs"), src).unwrap();
         fs::write(root.join("fake.sh"), FAKE).unwrap();
         Self { root }
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz"));
-        c.arg("fuzz").arg("--root").arg(&self.root).args(["--fuzz-cmd", "sh fake.sh", "--no-reach"]).args(args);
+        c.arg("fuzz").arg("--root").arg(&self.root).args(["--fuzz-cmd", "sh fake.sh"]).args(args);
         c
     }
 
@@ -122,7 +122,7 @@ fn the_job_count_caps_how_many_run_at_once() {
 }
 
 #[test]
-fn each_harness_gets_a_summary_a_log_and_the_right_verdict() {
+fn each_harness_gets_a_summary_a_log_and_the_right_result() {
     let p = Project::new("summary", &FOUR);
     let (out, _) = p.run(&["--fuzz-time", "1", "--jobs", "4"]);
     let t = text(&out);
@@ -157,16 +157,35 @@ fn a_clean_parallel_run_says_so() {
 }
 
 #[test]
-fn harness_and_proved_filters_still_apply() {
-    let p = Project::new("filters", &["alpha", "beta"]);
-    fs::write(p.root.join(".kfuzz/triage.tsv"), "alpha\tinconclusive\ttimeout\nbeta\tproved\t\nc\tinconclusive\tx\n").unwrap();
+fn the_harness_filter_runs_just_that_harness() {
+    let p = Project::new("filters", &["alpha", "beta", "c"]);
     let (out, _) = p.run(&["--fuzz-time", "1", "--jobs", "4"]);
-    let t = text(&out);
-    assert!(t.contains("fuzzing 2 harness(es)"), "proved `beta` must be skipped: {t}"); // alpha and c
-    assert!(!t.contains("beta"), "{t}");
-    // a single harness never needs more than one worker
-    let (out, _) = p.run(&["--fuzz-time", "1", "--harness", "alpha"]);
-    assert!(text(&out).contains("fuzz alpha (inconclusive) for 1s"), "{}", text(&out));
+    assert!(text(&out).contains("fuzzing 3 harness(es)"), "{}", text(&out));
+    // a single harness never needs more than one worker; the module-qualified name works too
+    for name in ["alpha", "proofs::alpha"] {
+        let (out, _) = p.run(&["--fuzz-time", "1", "--harness", name]);
+        let t = text(&out);
+        assert!(t.contains("fuzz alpha for 1s") && !t.contains("beta"), "{t}");
+    }
+    let (out, _) = p.run(&["--fuzz-time", "1", "--harness", "nope"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("no harness named `nope`; found: alpha, beta, c"), "{}", text(&out));
+}
+
+#[test]
+fn the_removed_kani_commands_and_options_say_so() {
+    let p = Project::new("removed", &["alpha"]);
+    for args in [["--timeout", "5"], ["--all", ""], ["--no-reach", ""], ["--kani-args", "x"], ["--assist-args", "x"]] {
+        let args: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
+        let (out, _) = p.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(text(&out).contains("belonged to the Kani pipeline"), "{args:?}: {}", text(&out));
+    }
+    for cmd in ["triage", "assist"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cargo-kfuzz")).arg(cmd).arg("--root").arg(&p.root).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{cmd}");
+        assert!(text(&out).contains("was part of the Kani pipeline"), "{cmd}: {}", text(&out));
+    }
 }
 
 #[test]
@@ -266,10 +285,10 @@ fn a_crash_wins_over_a_command_that_could_not_run() {
 #[test]
 fn errors_before_any_fuzzing_exit_one() {
     let p = Project::new("exit-error", &["alpha"]);
-    fs::remove_file(p.root.join(".kfuzz/triage.tsv")).unwrap();
+    fs::write(p.root.join("src/proofs.rs"), "pub fn f() {}\n").unwrap();
     let (c, t) = code(&p, &["--jobs", "2"]);
     assert_eq!(c, Some(1), "{t}");
-    assert!(t.contains("no triage results yet"), "{t}");
+    assert!(t.contains("no fuzz targets") && t.contains("#[kfuzz::harness]") && t.contains("cargo kfuzz init"), "{t}");
 }
 
 #[test]
@@ -277,7 +296,7 @@ fn one_at_a_time_still_shows_the_fuzzers_output_live_and_logs_it() {
     let p = Project::new("live", &["alpha"]);
     let (out, _) = p.run(&["--fuzz-time", "1", "--jobs", "1"]);
     let t = text(&out);
-    assert!(t.contains("fuzz alpha (inconclusive) for 1s"), "{t}");
+    assert!(t.contains("fuzz alpha for 1s"), "{t}");
     assert!(t.contains("Done 100 runs in 1 second(s)"), "the fuzzer's own output should reach the terminal: {t}");
     assert!(t.contains("result: clean") && t.contains("log: "), "{t}");
     let log = fs::read_to_string(p.root.join(".kfuzz/logs/fuzz-alpha.log")).unwrap();

@@ -2,16 +2,20 @@ use crate::Input;
 
 /// Decodes a value from fuzz bytes.
 ///
-/// The layout is chosen to match what Kani's concrete playback emits for the
-/// corresponding `kani::any()` calls, so solver-found inputs replay unchanged:
+/// The layout is fixed-width and flat, so a value's bytes sit at a known offset in
+/// the input (which is what lets a solver map an operand back to input bytes):
 /// - integers and floats: `size_of::<T>()` little-endian bytes;
-/// - `bool`: one byte (Kani emits 0 or 1);
+/// - `bool`: one byte (0 is false, anything else true);
 /// - arrays and tuples: their elements in order;
-/// - `Option<T>`: a `bool` tag, then `T` if `Some`.
-///
-/// Primitives are checked against Kani's playback output. For compound types,
-/// confirm against a real playback test before relying on seed transfer, since a
-/// mismatch only weakens seeds and never causes false bug reports.
+/// - `Option<T>`: a `bool` tag, then `T` if `Some`;
+/// - `Vec<T>`, `Box<[T]>`: one length byte (capped at [`MAX_LEN`]), then that many
+///   elements. `String`: the same, over bytes, decoded as UTF-8 with invalid
+///   sequences replaced. Anything after a variable-length value starts at a
+///   position that depends on its length;
+/// - `Box<T>`: just `T`;
+/// - structs: their fields in order; enums: one tag byte (the variant is the tag
+///   modulo the number of variants), then that variant's fields. Derive it with
+///   `#[derive(kfuzz::Arbitrary)]`.
 pub trait Arbitrary: Sized {
     fn arbitrary(input: &mut Input<'_>) -> Self;
 }
@@ -36,7 +40,7 @@ impl Arbitrary for bool {
 
 impl Arbitrary for char {
     fn arbitrary(input: &mut Input<'_>) -> Self {
-        // Kani only produces valid chars; map invalid fuzz values to NUL.
+        // Not every `u32` is a `char`: map the invalid ones to NUL.
         char::from_u32(u32::arbitrary(input)).unwrap_or('\0')
     }
 }
@@ -47,7 +51,17 @@ impl Arbitrary for () {
 
 impl<T: Arbitrary, const N: usize> Arbitrary for [T; N] {
     fn arbitrary(input: &mut Input<'_>) -> Self {
-        core::array::from_fn(|_| T::arbitrary(input))
+        // Filled in place, in this crate's own code (not `core::array::from_fn`): the
+        // concolic build instruments this crate, so it sees every element move into the
+        // array, and a value that came from the input keeps being tracked.
+        let mut out = core::mem::MaybeUninit::<[T; N]>::uninit();
+        let base = out.as_mut_ptr().cast::<T>();
+        for i in 0..N {
+            // SAFETY: `i < N`, so the write is inside the array, and the loop fills every slot.
+            unsafe { base.add(i).write(T::arbitrary(input)) };
+        }
+        // SAFETY: all `N` elements were written above.
+        unsafe { out.assume_init() }
     }
 }
 
@@ -58,6 +72,54 @@ impl<T: Arbitrary> Arbitrary for Option<T> {
         } else {
             None
         }
+    }
+}
+
+/// The longest `Vec`, `String` or boxed slice decoded from a length byte.
+pub const MAX_LEN: usize = 64;
+
+/// Reads a length byte, capped at [`MAX_LEN`].
+pub fn length(input: &mut Input<'_>) -> usize {
+    let n = usize::from(input.bytes::<1>()[0]);
+    // a comparison, not `Ord::min` (a call into `core`, opaque to the concolic build)
+    if n > MAX_LEN {
+        MAX_LEN
+    } else {
+        n
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Vec<T> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        let n = length(input);
+        // pushed one at a time here rather than `collect`ed inside `alloc`, so that the
+        // concolic build (which instruments this crate) sees each element arrive
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(T::arbitrary(input));
+        }
+        v
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Box<[T]> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        Vec::<T>::arbitrary(input).into_boxed_slice()
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Box<T> {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        Box::new(T::arbitrary(input))
+    }
+}
+
+impl Arbitrary for String {
+    fn arbitrary(input: &mut Input<'_>) -> Self {
+        let bytes = Vec::<u8>::arbitrary(input);
+        // valid UTF-8 keeps its buffer (and so, in the concolic build, its symbolic bytes);
+        // anything else is repaired as before
+        String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 

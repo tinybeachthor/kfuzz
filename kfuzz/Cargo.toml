@@ -2,14 +2,28 @@
 name = "kfuzz"
 version = "0.1.0"
 edition = "2021"
-description = "Runtime for kfuzz: one harness, two engines (Kani proofs + directed fuzzing)"
+description = "Runtime for kfuzz: contracts and harnesses for comparison-aware fuzzing"
 
 [features]
 default = ["macros"]
 macros = ["dep:kfuzz-macros"]
+# Async harnesses: `rt::block_on` runs a future on a single-threaded Tokio runtime with
+# paused time and (with `--cfg tokio_unstable`) a seeded scheduler. Without the feature
+# `block_on` still exists but panics, so a crate with async harnesses builds either way.
+tokio = ["dep:tokio"]
+# The concolic build: `Input` tells the trace which bytes are input, and `concolic::main`
+# is the entry point of the binary that records one (see `kfuzz-sym`).
+concolic = ["dep:kfuzz-sym"]
 
 [dependencies]
 kfuzz-macros = { path = "../kfuzz-macros", optional = true }
+kfuzz-sym = { path = "../kfuzz-sym", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "time", "test-util"] }
+
+[dev-dependencies]
+# The tests of the `tokio` feature: the crate depending on itself turns the feature on.
+kfuzz = { path = ".", features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["macros", "sync", "rt", "time", "test-util"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }

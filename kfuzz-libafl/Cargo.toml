@@ -1,0 +1,17 @@
+[package]
+name = "kfuzz-libafl"
+version = "0.1.0"
+edition = "2021"
+description = "LibAFL fuzzing engine for kfuzz harnesses: libFuzzer-style command line, comparison-aware mutation"
+
+[dependencies]
+libafl = { version = "0.16.1", default-features = false, features = ["std", "serdeany_autoreg"] }
+libafl_bolts = { version = "0.16.1", default-features = false, features = ["std", "serdeany_autoreg"] }
+# no `sancov_cmplog`: the comparison hooks are this crate's own (src/cmp_hooks.c)
+libafl_targets = { version = "0.16.1", default-features = false, features = ["std", "sancov_8bit", "sancov_pcguard_edges", "cmplog"] }
+sha1 = "0.10"
+kfuzz-concolic = { path = "../kfuzz-concolic" }
+kfuzz-sym = { path = "../kfuzz-sym" }
+
+[build-dependencies]
+cc = "1.2"
