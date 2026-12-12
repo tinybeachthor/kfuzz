@@ -17,10 +17,32 @@ use kfuzz_sym::trace::{self, cast, op, ty, un, Event, Opd};
 use crate::expr::{Arena, BinOp, CmpOp, FpCmpOp, FpOp, Id, UnOp};
 use crate::sites::{SiteKind, Sites};
 
-/// The direction of a `switchInt` that matched no listed value.
-pub const OTHERWISE: u64 = u64::MAX;
-/// The direction of a site the inventory does not know: "not what happened".
-pub const OTHER_WAY: u64 = u64::MAX - 1;
+/// One way out of a decision. Every bit pattern of a `switchInt`'s operand can be a listed
+/// value (-1 is all ones), so what is not a value is not a number either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Dir {
+    /// A `switchInt` value, masked to the operand's width; for an assertion, the
+    /// condition's truth (0 or 1).
+    Value(u128),
+    /// A `switchInt` that matched no listed value.
+    Otherwise,
+    /// At a site the inventory does not know: "not what happened".
+    OtherWay,
+    /// A function was entered. No site has it: it lets function entries be minimized
+    /// along with branch directions.
+    Entered,
+}
+
+impl std::fmt::Display for Dir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Dir::Value(v) => write!(f, "{v:#x}"),
+            Dir::Otherwise => f.write_str("otherwise"),
+            Dir::OtherWay => f.write_str("other way"),
+            Dir::Entered => f.write_str("entered"),
+        }
+    }
+}
 
 /// Longest path constraint list kept, and most expression nodes built: beyond them the
 /// replay goes on, but everything is concrete.
@@ -39,7 +61,7 @@ pub enum What {
 /// A direction of a site other than the one taken, and the condition that selects it.
 #[derive(Debug, Clone, Copy)]
 pub struct Alt {
-    pub dir: u64,
+    pub dir: Dir,
     pub cond: Id,
 }
 
@@ -50,7 +72,7 @@ pub struct Constraint {
     pub what: What,
     /// 1 bit wide; true for the input of the run.
     pub cond: Id,
-    pub taken: u64,
+    pub taken: Dir,
     pub alts: Vec<Alt>,
 }
 
@@ -68,7 +90,7 @@ pub struct Analysis {
     pub arena: Arena,
     pub constraints: Vec<Constraint>,
     /// Every `(site, direction)` the run took, symbolic or not.
-    pub visited: Vec<(u64, u64)>,
+    pub visited: Vec<(u64, Dir)>,
     /// Input bytes the program read.
     pub input_len: u32,
     pub truncated: bool,
@@ -112,7 +134,7 @@ struct Replayer<'s> {
     arena: Arena,
     shadow: HashMap<u64, Entry>,
     constraints: Vec<Constraint>,
-    visited: Vec<(u64, u64)>,
+    visited: Vec<(u64, Dir)>,
     input_len: u32,
     pending: Vec<Pending>,
     /// While the `Param` events of a bound `FnEntry` arrive: the arguments, and the next one.
@@ -513,9 +535,9 @@ impl Replayer<'_> {
             _ => (None, true),
         };
         let taken = match &values {
-            Some(vs) if vs.iter().any(|k| *k & mask_w(w) == v) => v as u64,
-            Some(_) => OTHERWISE,
-            None => v as u64,
+            Some(vs) if vs.iter().any(|k| *k & mask_w(w) == v) => Dir::Value(v),
+            Some(_) => Dir::Otherwise,
+            None => Dir::Value(v),
         };
         self.visited.push((loc, taken));
         let (x, sym) = self.opd(a, ta);
@@ -527,44 +549,41 @@ impl Replayer<'_> {
             // unknown site: only "something else than this value" is known
             let cond = self.is(x, v);
             let other = self.arena.un(UnOp::Not, cond);
-            self.constraints.push(Constraint { loc, what: What::Branch, cond, taken, alts: vec![Alt { dir: OTHER_WAY, cond: other }] });
+            self.constraints.push(Constraint { loc, what: What::Branch, cond, taken, alts: vec![Alt { dir: Dir::OtherWay, cond: other }] });
             return;
         };
         let masked: Vec<u128> = values.iter().map(|k| k & mask_w(w)).collect();
-        let dir_cond = |me: &mut Self, dir: u64| -> Id {
-            if dir == OTHERWISE {
-                // none of the listed values
-                let mut acc: Option<Id> = None;
-                for k in &masked {
-                    let is = me.is(x, *k);
-                    let not = me.arena.un(UnOp::Not, is);
-                    acc = Some(match acc {
-                        None => not,
-                        Some(p) => me.arena.bin(BinOp::And, p, not),
-                    });
-                }
-                acc.unwrap_or_else(|| me.arena.konst(1, 1))
-            } else {
-                me.is(x, u128::from(dir))
+        // `otherwise`: none of the listed values
+        let none_of = |me: &mut Self| -> Id {
+            let mut acc: Option<Id> = None;
+            for k in &masked {
+                let is = me.is(x, *k);
+                let not = me.arena.un(UnOp::Not, is);
+                acc = Some(match acc {
+                    None => not,
+                    Some(p) => me.arena.bin(BinOp::And, p, not),
+                });
             }
+            acc.unwrap_or_else(|| me.arena.konst(1, 1))
         };
-        let cond = dir_cond(self, taken);
+        // a listed direction is only taken when the run had that value
+        let cond = if taken == Dir::Otherwise { none_of(self) } else { self.is(x, v) };
         let mut alts = Vec::new();
         for k in &masked {
-            let dir = *k as u64;
+            let dir = Dir::Value(*k);
             if dir != taken {
-                alts.push(Alt { dir, cond: dir_cond(self, dir) });
+                alts.push(Alt { dir, cond: self.is(x, *k) });
             }
         }
-        if otherwise && taken != OTHERWISE {
-            alts.push(Alt { dir: OTHERWISE, cond: dir_cond(self, OTHERWISE) });
+        if otherwise && taken != Dir::Otherwise {
+            alts.push(Alt { dir: Dir::Otherwise, cond: none_of(self) });
         }
         self.constraints.push(Constraint { loc, what: What::Branch, cond, taken, alts });
     }
 
     fn check(&mut self, loc: u64, kind: u8, expected: bool, a: &Opd) {
         self.stats.branches += 1;
-        self.visited.push((loc, u64::from(expected)));
+        self.visited.push((loc, Dir::Value(u128::from(expected))));
         let (x, sym) = self.opd(a, ty::code(ty::BOOL, 1));
         if !sym || self.constraints.len() >= MAX_CONSTRAINTS {
             self.stats.concrete_branches += 1;
@@ -572,7 +591,7 @@ impl Replayer<'_> {
         }
         let not = self.arena.un(UnOp::Not, x);
         let (held, fails) = if expected { (x, not) } else { (not, x) };
-        self.constraints.push(Constraint { loc, what: What::Check(kind), cond: held, taken: u64::from(expected), alts: vec![Alt { dir: u64::from(!expected), cond: fails }] });
+        self.constraints.push(Constraint { loc, what: What::Check(kind), cond: held, taken: Dir::Value(u128::from(expected)), alts: vec![Alt { dir: Dir::Value(u128::from(!expected)), cond: fails }] });
     }
 }
 
@@ -658,7 +677,7 @@ mod tests {
         let a = run(events, &switch_site(0xA, &[0], true));
         assert_eq!(a.constraints.len(), 1);
         let c = &a.constraints[0];
-        assert_eq!((c.taken, c.alts.len()), (0, 1));
+        assert_eq!((c.taken, c.alts.len()), (Dir::Value(0), 1));
         let seven = 7u32.to_le_bytes();
         assert!(holds(&a, c.cond, &seven), "the run's own input satisfies the constraint it made");
         assert!(!holds(&a, c.alts[0].cond, &seven));
@@ -669,7 +688,7 @@ mod tests {
         assert!(holds(&a, c.alts[0].cond, &solution.to_le_bytes()), "the flip is solved by the true solution");
         assert!(!holds(&a, c.cond, &solution.to_le_bytes()));
         assert_eq!(a.input_len, 4);
-        assert_eq!(a.visited, [(0xA, 0)]);
+        assert_eq!(a.visited, [(0xA, Dir::Value(0))]);
     }
 
     #[test]
@@ -680,7 +699,7 @@ mod tests {
         ];
         let a = run(events, &switch_site(1, &[0], true));
         assert!(a.constraints.is_empty());
-        assert_eq!(a.visited, [(1, OTHERWISE)]);
+        assert_eq!(a.visited, [(1, Dir::Otherwise)]);
     }
 
     #[test]
@@ -690,17 +709,17 @@ mod tests {
         let mk = |v: u128| vec![input(0x100, 0, 1), Event::Branch { loc: 5, ta: U8, a: Opd::at(0x100, v, 1) }];
         let a = run(mk(9), &sites);
         let c = &a.constraints[0];
-        assert_eq!(c.taken, 9);
-        let dirs: Vec<u64> = c.alts.iter().map(|x| x.dir).collect();
-        assert_eq!(dirs, [3, OTHERWISE]);
+        assert_eq!(c.taken, Dir::Value(9));
+        let dirs: Vec<Dir> = c.alts.iter().map(|x| x.dir).collect();
+        assert_eq!(dirs, [Dir::Value(3), Dir::Otherwise]);
         assert!(holds(&a, c.cond, &[9]));
         assert!(holds(&a, c.alts[0].cond, &[3]) && !holds(&a, c.alts[0].cond, &[4]));
         assert!(holds(&a, c.alts[1].cond, &[4]) && !holds(&a, c.alts[1].cond, &[3]) && !holds(&a, c.alts[1].cond, &[9]));
         // run with a value that matches nothing: the alternatives are the two listed values
         let a = run(mk(4), &sites);
         let c = &a.constraints[0];
-        assert_eq!(c.taken, OTHERWISE);
-        assert_eq!(c.alts.iter().map(|x| x.dir).collect::<Vec<_>>(), [3, 9]);
+        assert_eq!(c.taken, Dir::Otherwise);
+        assert_eq!(c.alts.iter().map(|x| x.dir).collect::<Vec<_>>(), [Dir::Value(3), Dir::Value(9)]);
         assert!(holds(&a, c.cond, &[4]) && !holds(&a, c.cond, &[3]));
     }
 
@@ -873,7 +892,7 @@ mod tests {
         assert_eq!(a.constraints.len(), 1);
         let c = &a.constraints[0];
         assert!(holds(&a, c.cond, &[3]), "3 < 10: Less, the direction taken");
-        let way = |dir: u64| c.alts.iter().find(|x| x.dir == dir).map(|x| x.cond).unwrap();
+        let way = |v: u128| c.alts.iter().find(|x| x.dir == Dir::Value(v)).map(|x| x.cond).unwrap();
         assert!(holds(&a, way(0), &[10]) && !holds(&a, way(0), &[11]));
         assert!(holds(&a, way(1), &[11]) && !holds(&a, way(1), &[0x80]), "0x80 is -128: less, signed");
     }
@@ -958,12 +977,48 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_minus_one_is_not_the_otherwise_direction() {
+        // `match a.cmp(&b)`: the discriminant is an `isize`, and `Less` is -1
+        let i64_code = ty::code(ty::SINT, 8);
+        let minus_one = u128::from(u64::MAX);
+        let events = vec![
+            input(0x100, 0, 1),
+            Event::Cast { kind: cast::INT_TO_INT, ta: I8, td: i64_code, a: Opd::at(0x100, 0xFF, 1), d: 0x200 },
+            Event::Branch { loc: 6, ta: i64_code, a: Opd::at(0x200, minus_one, 8) },
+        ];
+        let a = run(events, &switch_site(6, &[0, 1, minus_one], true));
+        let c = &a.constraints[0];
+        assert!(holds(&a, c.cond, &[0xFF]), "the run's own input takes the direction it took");
+        assert_eq!(c.taken, Dir::Value(minus_one));
+        assert_eq!(c.alts.iter().map(|x| x.dir).collect::<Vec<_>>(), [Dir::Value(0), Dir::Value(1), Dir::Otherwise]);
+        let otherwise = c.alts[2].cond;
+        assert!(holds(&a, otherwise, &[2]) && !holds(&a, otherwise, &[0xFF]));
+    }
+
+    #[test]
+    fn a_128_bit_value_is_not_cut_to_64_bits() {
+        // 1 << 64 and 0 have the same low 64 bits
+        let u128_code = ty::code(ty::UINT, 16);
+        let events = vec![
+            input(0x100, 0, 16),
+            Event::Branch { loc: 6, ta: u128_code, a: Opd::at(0x100, 1 << 64, 16) },
+        ];
+        let a = run(events, &switch_site(6, &[0, 1 << 64, u128::MAX], true));
+        let c = &a.constraints[0];
+        assert_eq!(c.taken, Dir::Value(1 << 64));
+        assert!(holds(&a, c.cond, &(1u128 << 64).to_le_bytes()));
+        assert_eq!(c.alts.iter().map(|x| x.dir).collect::<Vec<_>>(), [Dir::Value(0), Dir::Value(u128::MAX), Dir::Otherwise]);
+        assert!(holds(&a, c.alts[0].cond, &0u128.to_le_bytes()));
+        assert!(holds(&a, c.alts[1].cond, &u128::MAX.to_le_bytes()));
+    }
+
+    #[test]
     fn a_site_the_inventory_does_not_know_still_flips() {
         let events = vec![input(0x100, 0, 1), Event::Branch { loc: 99, ta: U8, a: Opd::at(0x100, 7, 1) }];
         let a = run(events, &Sites::default());
         let c = &a.constraints[0];
         assert!(holds(&a, c.cond, &[7]));
         assert!(holds(&a, c.alts[0].cond, &[8]) && !holds(&a, c.alts[0].cond, &[7]));
-        assert_eq!(c.alts[0].dir, OTHER_WAY);
+        assert_eq!(c.alts[0].dir, Dir::OtherWay);
     }
 }

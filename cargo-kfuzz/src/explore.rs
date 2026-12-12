@@ -20,7 +20,7 @@ use kfuzz_concolic::callgraph;
 use kfuzz_concolic::closure::{self, Reason, Report};
 use kfuzz_concolic::coverage::{self, Coverage};
 use kfuzz_concolic::memory::Memory;
-use kfuzz_concolic::replay::replay;
+use kfuzz_concolic::replay::{replay, Dir};
 use kfuzz_concolic::sites::{self, Function, Sites};
 use serde_json::{json, Value};
 
@@ -245,7 +245,7 @@ pub fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, plan: &Plan, say: &mut dy
 
     // what the corpus already covers: a round that adds nothing to it is a fixpoint
     let (mut entries, _) = trace_corpus(ctx, &bin, &scratch, &corpus);
-    let mut taken: BTreeSet<(u64, u64)> = union(&entries).visited;
+    let mut taken: BTreeSet<(u64, Dir)> = union(&entries).visited;
     let mut rounds = 0;
     let mut summary = Vec::new();
     // what the crashing inputs cover (they are not in the corpus)
@@ -324,7 +324,7 @@ pub fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, plan: &Plan, say: &mut dy
 
     if plan.minimize {
         // the functions an input enters count too: `ci` picks harnesses by them
-        let covers: Vec<BTreeSet<(u64, u64)>> = entries.iter().map(|e| e.cov.visited.iter().copied().chain(e.cov.functions.iter().map(|f| (*f, ENTERED))).collect()).collect();
+        let covers: Vec<BTreeSet<(u64, Dir)>> = entries.iter().map(|e| e.cov.visited.iter().copied().chain(e.cov.functions.iter().map(|f| (*f, Dir::Entered))).collect()).collect();
         let mut keep = coverage::minimize(&entries.iter().zip(&covers).map(|(e, c)| (e.len, c)).collect::<Vec<_>>());
         // the snapshot of this corpus is what `ci` checks behaviour against, and a change
         // can keep every branch and still change a result: keep a few more inputs, each
@@ -374,8 +374,6 @@ pub fn explore_one(o: &Opts, ctx: &Ctx, job: &FuzzJob, plan: &Plan, say: &mut dy
     Ok(Explored { stop, rounds, seconds: started.elapsed().as_secs_f64(), coverage, memory, summary })
 }
 
-/// The direction a function's entry stands for in the minimization (no site has it).
-const ENTERED: u64 = u64::MAX - 1;
 /// Inputs the minimization keeps beyond coverage, for outputs no kept input has.
 const EXTRA_OUTPUTS: usize = 8;
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kfuzz_sym::trace::{Event, Trace};
 
-use crate::replay::Analysis;
+use crate::replay::{Analysis, Dir};
 
 /// The status `kfuzz::concolic::main` exits with when the harness panicked.
 pub const EXIT_PANIC: i32 = 77;
@@ -51,7 +51,7 @@ pub fn run_traced(bin: &Path, scratch: &Path, input: &[u8], limit: Duration) -> 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Coverage {
     /// Every `(site, direction)` taken (for an assert, the direction is whether it held).
-    pub visited: BTreeSet<(u64, u64)>,
+    pub visited: BTreeSet<(u64, Dir)>,
     /// The sites where the decision depended on the input in this run.
     pub symbolic: BTreeSet<u64>,
     /// The instrumented functions the run entered (their inventory ids).
@@ -85,8 +85,8 @@ impl Coverage {
 /// takes, picked greedily (most new directions first; on a tie, the shorter input, then
 /// the earlier one). `entries` are `(input length, its directions)`; the result is indices
 /// into it, in the order picked.
-pub fn minimize(entries: &[(usize, &BTreeSet<(u64, u64)>)]) -> Vec<usize> {
-    let mut left: BTreeSet<(u64, u64)> = entries.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+pub fn minimize(entries: &[(usize, &BTreeSet<(u64, Dir)>)]) -> Vec<usize> {
+    let mut left: BTreeSet<(u64, Dir)> = entries.iter().flat_map(|(_, v)| v.iter().copied()).collect();
     let mut picked = Vec::new();
     let mut used = vec![false; entries.len()];
     while !left.is_empty() {
@@ -108,8 +108,8 @@ pub fn minimize(entries: &[(usize, &BTreeSet<(u64, u64)>)]) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    fn set(v: &[(u64, u64)]) -> BTreeSet<(u64, u64)> {
-        v.iter().copied().collect()
+    fn set(v: &[(u64, u128)]) -> BTreeSet<(u64, Dir)> {
+        v.iter().map(|(s, d)| (*s, Dir::Value(*d))).collect()
     }
 
     #[test]
