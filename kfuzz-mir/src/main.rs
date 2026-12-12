@@ -122,7 +122,7 @@ fn main() -> std::process::ExitCode {
 const DEFAULT_INLINE_THRESHOLD: u32 = 400;
 
 /// Whether the crate called `name` is one of those in `KFUZZ_INSTRUMENT`.
-fn instrumented(name: &str) -> bool {
+pub fn instrumented(name: &str) -> bool {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| std::env::var("KFUZZ_INSTRUMENT").unwrap_or_default().split(',').map(|s| s.trim().replace('-', "_")).filter(|s| !s.is_empty()).collect());
     names.iter().any(|n| n == name)
