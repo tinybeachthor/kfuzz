@@ -168,6 +168,8 @@ fn the_fixture_is_traced_replayed_and_solved_to_each_of_its_panics() {
         (8, "async fn", "coroutine"),
         (9, "Vec<u8>", "buffer"),
         (10, "min and max", "extremes"),
+        (11, "variant in a niche", "niche"),
+        (12, "variant in a tag", "packet"),
     ];
     let mut failures = Vec::new();
     for (sel, name, want) in cases {
@@ -274,9 +276,11 @@ fn the_inventory_has_each_blind_spot_where_it_is() {
     assert!(missing.is_empty(), "not recorded: {missing:?}\nrecorded: {spots:#?}");
     let clean: Vec<_> = spots.iter().filter(|s| s.func == "blind::clean").collect();
     assert!(clean.is_empty(), "arithmetic, a loop and an assert lose nothing: {clean:?}");
+    let followed: Vec<_> = spots.iter().filter(|s| ["blind::followed", "niche", "packet"].contains(&s.func.as_str()) && s.category == C::EnumDiscriminant).collect();
+    assert!(followed.is_empty(), "variants of known layouts are followed: {followed:?}");
     // neither does a panic message count, in the functions the search solves
     for s in &spots {
-        if ["affine", "calls", "array", "signed", "extremes", "tagged", "rolling"].contains(&s.func.as_str()) {
+        if ["affine", "calls", "array", "signed", "extremes", "tagged", "rolling", "niche"].contains(&s.func.as_str()) {
             panic!("{s:?}");
         }
     }

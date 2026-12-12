@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::Path;
 
-use trace::{Event, Opd};
+use trace::{Event, Niche, Opd};
 
 /// Events recorded before the run is cut short. A trace this long is one the solver
 /// could not use anyway.
@@ -93,11 +93,19 @@ fn enabled() -> bool {
 /// The value at `p` as an operand: `konst` for a constant of the program text.
 /// Only scalars (at most 16 bytes) are read; anything else gets a zero value.
 fn opd<T>(p: *const T, konst: bool) -> Opd {
-    let n = size_of::<T>();
+    // SAFETY: the driver passes the address of a live scalar place of type `T`.
+    unsafe { opd_bytes(p.cast(), size_of::<T>(), konst) }
+}
+
+/// The `n` bytes at `p` as an operand (none of them if there are more than 16).
+///
+/// # Safety
+/// `n` initialized bytes are readable at `p`.
+unsafe fn opd_bytes(p: *const u8, n: usize, konst: bool) -> Opd {
     let mut v = [0u8; 16];
     if n <= 16 && n > 0 {
-        // SAFETY: the driver passes the address of a live scalar place of type `T`.
-        unsafe { std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), n) };
+        // SAFETY: by this function's contract.
+        unsafe { std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), n) };
     }
     let len = if n <= 16 { n as u8 } else { 0 };
     Opd { addr: p as usize as u64, konst, val: u128::from_le_bytes(v), len }
@@ -160,6 +168,34 @@ pub fn cast<A, D>(meta: u32, a: *const A, d: *const D) {
     }
     let (kind, ta, td, fl) = unpack(meta);
     push(Event::Cast { kind, ta, td, a: opd(a, fl & A_CONST != 0), d: addr(d) });
+}
+
+/// `*d = discriminant(*e)` for an enum whose variant is encoded in the integer `offset`
+/// bytes into it. `meta` is `ta | td << 8 | niche << 16`: the type codes of that integer
+/// and of the discriminant, and whether the encoding is a [`Niche`], which `start`,
+/// `first`, `span` and `untagged` then describe.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn discr<E, D>(meta: u32, offset: u32, start: u128, first: u32, span: u32, untagged: u32, e: *const E, d: *const D) {
+    if !enabled() {
+        return;
+    }
+    let (ta, td, niche, _) = unpack(meta);
+    // SAFETY: the driver takes `offset` and the size in `ta` from the layout of `E`, and
+    // passes the address of a live `E`, whose tag is initialized.
+    let tag = unsafe { opd_bytes(e.cast::<u8>().add(offset as usize), trace::ty::bytes(ta) as usize, false) };
+    let niche = (niche != 0).then_some(Niche { start, first, span, untagged });
+    push(Event::Discr { ta, td, tag, d: addr(d), niche });
+}
+
+/// `len` bytes, `offset` bytes into `*e`, were written with something that is not tracked
+/// (the tag of a variant written in place).
+#[inline(never)]
+pub fn clobber_at<E>(offset: u32, len: u32, e: *const E) {
+    if !enabled() {
+        return;
+    }
+    push(Event::Clobber { dst: addr(e) + u64::from(offset), len });
 }
 
 /// `*dst = *src` for a value of any type (the shorter of the two sizes when a transmute

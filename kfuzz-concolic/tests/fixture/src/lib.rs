@@ -3,6 +3,7 @@
 //! memory, loops, casts, floats, `match`, and a failing overflow check.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 
 use kfuzz::Input;
 
@@ -106,6 +107,37 @@ pub fn buffer(v: Vec<u8>) {
 pub fn extremes(a: u32, b: u32) {
     if a.max(b) - a.min(b) == 0x1234_5678 && a.min(b) > 0x100 {
         panic!("extremes");
+    }
+}
+
+/// Nothing branches on `x` before the `match`: `NonZeroU32::new` reinterprets the number,
+/// and `None` is a zero in its place.
+pub fn niche(x: u32) {
+    match NonZeroU32::new(x ^ 0x5EED_CAFE) {
+        Some(_) => {}
+        None => panic!("niche"),
+    }
+}
+
+#[repr(u8)]
+#[allow(dead_code)]
+enum Packet {
+    Ping(u8),
+    Data(u8),
+    Stop(u8),
+}
+
+/// An enum with data whose tag byte is computed, with no branch, from the input.
+pub fn packet(code: u32, body: u8) {
+    let tag = u8::from(code == 0x0BAD_F00D) * 2;
+    let bytes = [tag, body];
+    // SAFETY: a `repr(u8)` enum with fields is its tag byte followed by the variant's
+    // fields, and `tag`, 0 or 2, names a variant. (Read through a reference: after a
+    // `transmute`, the debug check of the tag is a branch the search could use instead.)
+    let p = unsafe { &*bytes.as_ptr().cast::<Packet>() };
+    match *p {
+        Packet::Stop(b) if b == 0x42 => panic!("packet"),
+        _ => {}
     }
 }
 
@@ -213,11 +245,25 @@ pub mod blind {
         }
     }
 
-    pub fn variant(x: Option<u32>) -> u32 {
+    /// The layout of `Option<T>`, and so where its variant is written, is not known here.
+    pub fn variant<T>(x: Option<T>) -> u32 {
         match x {
-            Some(v) => v,
+            Some(_) => 1,
             None => 0,
         }
+    }
+
+    /// Layouts that are known, in a tag of their own or in a niche: followed, not lost.
+    pub fn followed(a: Option<u32>, b: Result<std::num::NonZeroU32, bool>, c: Option<&u8>) -> u32 {
+        let first = match a {
+            Some(v) => v,
+            None => 0,
+        };
+        let second = match b {
+            Ok(v) => v.get(),
+            Err(e) => u32::from(e),
+        };
+        first ^ second ^ u32::from(c.is_some())
     }
 
     pub fn length(s: &[u8]) -> bool {
@@ -249,7 +295,7 @@ pub mod blind {
 /// The input's first byte picks the function; the rest are its arguments.
 pub fn run(data: &[u8]) {
     let mut input = Input::new(data);
-    match input.any::<u8>() % 11 {
+    match input.any::<u8>() % 13 {
         0 => affine(input.any()),
         1 => calls(input.any(), input.any()),
         2 => array(input.any()),
@@ -260,6 +306,8 @@ pub fn run(data: &[u8]) {
         7 => signed(input.any()),
         8 => coroutine(input.any(), input.any()),
         9 => buffer(input.any()),
-        _ => extremes(input.any(), input.any()),
+        10 => extremes(input.any(), input.any()),
+        11 => niche(input.any()),
+        _ => packet(input.any(), input.any()),
     }
 }

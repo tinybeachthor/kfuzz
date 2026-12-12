@@ -24,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 use kfuzz_sym::blind::Category;
 use kfuzz_sym::trace::{cast, check, op, un};
 use kfuzz_sym::trace::ty as tycode;
-use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_abi::{FieldIdx, Primitive, TagEncoding, VariantIdx, Variants};
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId, LOCAL_CRATE};
 use rustc_index::{IndexSlice, IndexVec};
@@ -41,6 +41,8 @@ struct Hooks {
     cast: DefId,
     copy: DefId,
     clobber: DefId,
+    clobber_at: DefId,
+    discr: DefId,
     branch: DefId,
     check: DefId,
     call_begin: DefId,
@@ -68,6 +70,8 @@ fn find_hooks(tcx: TyCtxt<'_>) -> Option<Hooks> {
         cast: get("cast")?,
         copy: get("copy")?,
         clobber: get("clobber")?,
+        clobber_at: get("clobber_at")?,
+        discr: get("discr")?,
         branch: get("branch")?,
         check: get("check")?,
         call_begin: get("call_begin")?,
@@ -296,6 +300,23 @@ enum Model {
     Copy,
 }
 
+/// How the variant of an enum lies in its bytes.
+enum TagLayout {
+    /// Only one variant can exist: nothing says which.
+    Fixed,
+    /// The integer of type `code`, `offset` bytes in: the discriminant itself, or a niche.
+    Field { offset: u32, code: u8, niche: Option<TagNiche> },
+}
+
+/// `kfuzz_sym::trace::Niche`, as the layout gives it.
+#[derive(Clone, Copy)]
+struct TagNiche {
+    start: u128,
+    first: u32,
+    span: u32,
+    untagged: u32,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Flavor {
     Plain,
@@ -435,6 +456,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         Operand::const_from_scalar(self.tcx, self.tcx.types.u32, Scalar::from_u32(v), self.si.span)
     }
 
+    fn c_u128(&self, v: u128) -> Operand<'tcx> {
+        Operand::const_from_scalar(self.tcx, self.tcx.types.u128, Scalar::from_u128(v), self.si.span)
+    }
+
     fn c_bool(&self, v: bool) -> Operand<'tcx> {
         Operand::const_from_scalar(self.tcx, self.tcx.types.bool, Scalar::from_bool(v), self.si.span)
     }
@@ -506,12 +531,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let (dest, rv) = &**b;
                 self.assign_stmt(*dest, rv);
             }
-            // an enum's tag is written without a value: whatever was symbolic there is stale
+            // an enum's tag is written with a constant: whatever was symbolic there is stale
             // (a coroutine's resume state is not data, and the place is the whole coroutine,
             // whose saved locals are where an `async fn` keeps its symbolic values)
-            StatementKind::SetDiscriminant { place, .. } if !matches!(self.place_ty(**place).kind(), TyKind::Coroutine(..)) => {
-                self.blind(Category::SetDiscriminant, "");
-                self.clobber(**place)
+            StatementKind::SetDiscriminant { place, variant_index } if !matches!(self.place_ty(**place).kind(), TyKind::Coroutine(..)) => {
+                self.set_discriminant(**place, *variant_index)
             }
             _ => {}
         }
@@ -528,17 +552,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             Rvalue::UnaryOp(u, o) => self.unary(dest, *u, o),
             Rvalue::Cast(kind, o, to) => self.cast(dest, *kind, o, *to),
             Rvalue::Aggregate(kind, fields) => self.aggregate(dest, kind, fields),
-            // a fieldless enum (`Ordering`) is its tag: the discriminant is its value
-            Rvalue::Discriminant(p) if plain(*p) && self.fieldless_enum(self.place_ty(*p)) => {
-                self.clobber(dest);
-                self.copy(&Operand::Copy(*p), dest)
-            }
-            Rvalue::Discriminant(p) => {
-                if matches!(self.place_ty(*p).kind(), TyKind::Adt(def, _) if def.is_enum()) {
-                    self.blind(Category::EnumDiscriminant, "");
-                }
-                self.clobber(dest)
-            }
+            Rvalue::Discriminant(p) => self.discriminant(dest, *p),
             Rvalue::Repeat(o, _) => {
                 if !matches!(o, Operand::Constant(_)) {
                     self.blind(Category::ArrayRepeat, "");
@@ -548,6 +562,82 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             Rvalue::WrapUnsafeBinder(..) => self.clobber(dest),
             // pointers and references are never symbolic
             Rvalue::Ref(..) | Rvalue::Reborrow(..) | Rvalue::RawPtr(..) | Rvalue::ThreadLocalRef(_) => {}
+        }
+    }
+
+    /// How `t`, an enum, encodes its variant; `None` when that is not known here (the
+    /// layout depends on a type parameter).
+    fn tag_layout(&self, t: Ty<'tcx>) -> Option<TagLayout> {
+        // a coroutine's layout is computed from its optimized MIR, which is what this pass
+        // is in the middle of making: asking would be a query cycle
+        let unsafe_to_ask = |t: Ty<'tcx>| matches!(t.kind(), TyKind::Coroutine(..) | TyKind::Alias(..));
+        if t.walk().filter_map(|a| a.as_type()).any(unsafe_to_ask) {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.def_id);
+        let layout = self.tcx.layout_of(env.as_query_input(t)).ok()?;
+        let Variants::Multiple { tag, tag_encoding, tag_field, .. } = &layout.variants else { return Some(TagLayout::Fixed) };
+        let primitive = tag.primitive();
+        let kind = if matches!(primitive, Primitive::Int(_, true)) { tycode::SINT } else { tycode::UINT };
+        let niche = match tag_encoding {
+            TagEncoding::Direct => None,
+            TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => Some(TagNiche {
+                start: *niche_start,
+                first: niche_variants.start.as_u32(),
+                span: niche_variants.last.as_u32() - niche_variants.start.as_u32(),
+                untagged: untagged_variant.as_u32(),
+            }),
+        };
+        Some(TagLayout::Field {
+            offset: layout.fields.offset(tag_field.as_usize()).bytes() as u32,
+            code: tycode::code(kind, primitive.size(&self.tcx).bytes() as u8),
+            niche,
+        })
+    }
+
+    /// `dest = discriminant(of)`.
+    fn discriminant(&mut self, dest: Place<'tcx>, of: Place<'tcx>) {
+        let t = self.place_ty(of);
+        // a coroutine's resume point is not data, and a type parameter is not an enum
+        if !plain(of) || !matches!(t.kind(), TyKind::Adt(def, _) if def.is_enum()) {
+            return self.clobber(dest);
+        }
+        let (offset, code, niche) = match self.tag_layout(t) {
+            None => {
+                self.blind(Category::EnumDiscriminant, "");
+                return self.clobber(dest);
+            }
+            Some(TagLayout::Fixed) => return self.clobber(dest),
+            Some(TagLayout::Field { offset, code, niche }) => (offset, code, niche),
+        };
+        let dt = self.place_ty(dest);
+        let meta = u32::from(code) | u32::from(ty_code(self.tcx, dt)) << 8 | u32::from(niche.is_some()) << 16;
+        let n = niche.unwrap_or(TagNiche { start: 0, first: 0, span: 0, untagged: 0 });
+        let e = self.addr_of(of, t);
+        let d = self.addr_of(dest, dt);
+        let args = vec![self.c_u32(meta), self.c_u32(offset), self.c_u128(n.start), self.c_u32(n.first), self.c_u32(n.span), self.c_u32(n.untagged), e, d];
+        self.call(self.h.discr, &[t, dt], args);
+    }
+
+    /// The tag of `variant` is written into `place`; the fields stay as they are.
+    fn set_discriminant(&mut self, place: Place<'tcx>, variant: VariantIdx) {
+        if !plain(place) {
+            return;
+        }
+        let t = self.place_ty(place);
+        match self.tag_layout(t) {
+            None => {
+                self.blind(Category::SetDiscriminant, "");
+                self.clobber(place);
+            }
+            Some(TagLayout::Fixed) => {}
+            // the variant with the niche in its own field has no tag to write
+            Some(TagLayout::Field { niche: Some(n), .. }) if n.untagged == variant.as_u32() => {}
+            Some(TagLayout::Field { offset, code, .. }) => {
+                let p = self.addr_of(place, t);
+                let args = vec![self.c_u32(offset), self.c_u32(tycode::bytes(code)), p];
+                self.call(self.h.clobber_at, &[t], args);
+            }
         }
     }
 
@@ -880,14 +970,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             (None, "from_le_bytes" | "from_ne_bytes", [_]) if little && int(dt) => Some(Model::Copy),
             (None, "to_le_bytes" | "to_ne_bytes", [x]) if little && int(*x) => Some(Model::Copy),
             _ => None,
-        }
-    }
-
-    /// An enum none of whose variants has a field: its value is its tag, stored directly.
-    fn fieldless_enum(&self, t: Ty<'tcx>) -> bool {
-        match t.kind() {
-            TyKind::Adt(def, _) => def.is_enum() && !def.variants().is_empty() && def.variants().iter().all(|v| v.fields.is_empty()),
-            _ => false,
         }
     }
 

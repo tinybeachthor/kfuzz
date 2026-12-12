@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use kfuzz_sym::trace::{self, cast, op, ty, un, Event, Opd};
+use kfuzz_sym::trace::{self, cast, op, ty, un, Event, Niche, Opd};
 
 use crate::expr::{Arena, BinOp, CmpOp, FpCmpOp, FpOp, Id, UnOp};
 use crate::sites::{SiteKind, Sites};
@@ -276,6 +276,7 @@ impl Replayer<'_> {
             Event::Bin { op, ta, tb, a, b, d, flag } => self.bin(*op, (*ta, *tb), (a, b), (*d, *flag)),
             Event::Un { op, ta, a, d } => self.un(*op, *ta, a, *d),
             Event::Cast { kind, ta, td, a, d } => self.cast(*kind, *ta, *td, a, *d),
+            Event::Discr { ta, td, tag, d, niche } => self.discr(*ta, *td, tag, *d, *niche),
             Event::Copy { src, dst, len } => self.copy(*src, *dst, *len),
             Event::Clobber { dst, len } => self.clear(*dst, *len),
             Event::Branch { loc, ta, a } => self.branch(*loc, *ta, a),
@@ -497,6 +498,50 @@ impl Replayer<'_> {
         self.store(d, td, e);
     }
 
+    /// The discriminant that the tag stands for. Which variant an enum is follows from the
+    /// input when the tag does: a niche in a field that holds input, or bytes of the input
+    /// read as an enum. A variant chosen by a branch has a constant tag, and is reached
+    /// through that branch.
+    fn discr(&mut self, ta: u8, td: u8, tag: &Opd, d: u64, niche: Option<Niche>) {
+        let (x, sym) = self.opd(tag, ta);
+        if !sym || self.full() {
+            return self.clear_result(d, td);
+        }
+        self.stats.symbolic_ops += 1;
+        let (w1, w2) = (ew(ta), ew(td));
+        let e = match niche {
+            // the tag is the discriminant, possibly narrower than its type
+            None if w2 > w1 && signed(ta) => self.arena.sext(x, w2),
+            None if w2 > w1 => self.arena.zext(x, w2),
+            None if w2 < w1 => self.arena.extract(x, w2 - 1, 0),
+            None => x,
+            // in a niche encoding a variant's discriminant is its index
+            Some(n) => {
+                let start = self.arena.konst(w1, n.start);
+                let first = self.arena.konst(w2, u128::from(n.first));
+                let (inside, variant) = if n.span == 0 {
+                    (self.arena.cmp(CmpOp::Eq, x, start), first)
+                } else {
+                    // `span` fits in the tag's width: the tag has that many spare values
+                    let k = self.arena.bin(BinOp::Sub, x, start);
+                    let span = self.arena.konst(w1, u128::from(n.span));
+                    let inside = self.arena.cmp(CmpOp::Ule, k, span);
+                    let k = if w2 > w1 {
+                        self.arena.zext(k, w2)
+                    } else if w2 < w1 {
+                        self.arena.extract(k, w2 - 1, 0)
+                    } else {
+                        k
+                    };
+                    (inside, self.arena.bin(BinOp::Add, k, first))
+                };
+                let untagged = self.arena.konst(w2, u128::from(n.untagged));
+                self.arena.ite(inside, variant, untagged)
+            }
+        };
+        self.store(d, td, e);
+    }
+
     /// `x == k` for the switch value `k`.
     fn is(&mut self, x: Id, k: u128) -> Id {
         let c = self.arena.konst(self.arena.width(x), k);
@@ -642,6 +687,55 @@ mod tests {
 
     fn holds(a: &Analysis, id: Id, input: &[u8]) -> bool {
         a.arena.eval(id, input) == 1
+    }
+
+    #[test]
+    fn a_discriminant_in_a_niche_follows_the_tag() {
+        const I64: u8 = ty::code(ty::SINT, 8);
+        // as `enum { A(bool), B, C, D }` over one input byte: the tags 2, 3 and 4 are the
+        // variants 1, 2 and 3, and any other tag is variant 0. Then one niche value, as
+        // `Option<NonZeroU32>`: 0 is variant 0, anything else is variant 1
+        let niche = Niche { start: 2, first: 1, span: 2, untagged: 0 };
+        let option = Niche { start: 0, first: 0, span: 0, untagged: 1 };
+        let events = vec![
+            input(0x1000, 0, 1),
+            input(0x1100, 1, 4),
+            Event::Discr { ta: U8, td: I64, tag: Opd::at(0x1000, 0, 1), d: 0x2000, niche: Some(niche) },
+            Event::Branch { loc: 0xA, ta: I64, a: Opd::at(0x2000, 0, 8) },
+            Event::Discr { ta: U32, td: I64, tag: Opd::at(0x1100, 7, 4), d: 0x2000, niche: Some(option) },
+            Event::Branch { loc: 0xB, ta: I64, a: Opd::at(0x2000, 1, 8) },
+        ];
+        let mut sites = switch_site(0xA, &[0, 1, 2, 3], false);
+        sites.parse("b\tS\tf\tsrc:2\t0,1\t0\t19\n");
+        let a = run(events, &sites);
+        let [first, second] = &a.constraints[..] else { panic!("{:?}", a.constraints) };
+        assert_eq!((first.taken, second.taken), (0, 1));
+        for byte in 0..=255u8 {
+            let variant = if (2..=4).contains(&byte) { u64::from(byte) - 1 } else { 0 };
+            let input = [byte, 7, 0, 0, 0];
+            assert_eq!(holds(&a, first.cond, &input), variant == 0, "{byte}");
+            for alt in &first.alts {
+                assert_eq!(holds(&a, alt.cond, &input), variant == alt.dir, "{byte} {}", alt.dir);
+            }
+        }
+        assert!(holds(&a, second.cond, &[0, 7, 0, 0, 0]));
+        assert!(holds(&a, second.alts[0].cond, &[0, 0, 0, 0, 0]), "only a zero is `None`");
+        assert!(!holds(&a, second.alts[0].cond, &[0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn a_direct_tag_widens_to_its_discriminant_and_a_constant_one_is_forgotten() {
+        const I64: u8 = ty::code(ty::SINT, 8);
+        let minus_two = 0xFFFF_FFFF_FFFF_FFFE_u128;
+        let discr = |addr| Event::Discr { ta: I8, td: I64, tag: Opd::at(addr, 0, 1), d: 0x2000, niche: None };
+        let branch = Event::Branch { loc: 0xA, ta: I64, a: Opd::at(0x2000, 0, 8) };
+        let sites = switch_site(0xA, &[0, minus_two], false);
+        let a = run(vec![input(0x1000, 0, 1), discr(0x1000), branch.clone()], &sites);
+        assert!(holds(&a, a.constraints[0].alts[0].cond, &[0xFE]), "sign-extended");
+        assert!(!holds(&a, a.constraints[0].alts[0].cond, &[2]));
+        // the tag at 0x1001 was never input: what `d` held before must not stay
+        let a = run(vec![input(0x1000, 0, 1), discr(0x1000), discr(0x1001), branch], &sites);
+        assert!(a.constraints.is_empty(), "{:?}", a.constraints);
     }
 
     #[test]

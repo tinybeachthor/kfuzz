@@ -48,10 +48,10 @@ categories! {
     Recursion = "recursion", Code, "recursion: path constraints grow with the depth until the replay truncates them";
     Union = "union", Code, "a union: its value is not followed";
     PointerCast = "pointer-cast", Code, "a raw pointer cast: the value is not followed";
-    EnumDiscriminant = "enum-discriminant", Kfuzz, "a `match` on an enum with data: which variant it is does not depend on the input, as far as the replay sees";
+    EnumDiscriminant = "enum-discriminant", Kfuzz, "a `match` on an enum whose layout depends on a type parameter or an `async` future: which variant it is does not depend on the input, as far as the replay sees";
     SliceLength = "slice-length", Kfuzz, "the length of a slice or `str` is not followed";
     ArrayRepeat = "array-repeat", Kfuzz, "`[x; n]`: the elements are not followed";
-    SetDiscriminant = "set-discriminant", Kfuzz, "a variant written in place: the value is forgotten";
+    SetDiscriminant = "set-discriminant", Kfuzz, "a variant of such an enum written in place: the value is forgotten";
 }
 
 impl Category {
