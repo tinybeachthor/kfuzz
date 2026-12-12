@@ -109,6 +109,143 @@ pub fn extremes(a: u32, b: u32) {
     }
 }
 
+/// One function for each kind of blind spot the driver records, and one with none. They
+/// are only compiled, never run.
+pub mod blind {
+    use std::collections::HashMap;
+
+    pub trait Shape {
+        fn area(&self) -> u32;
+    }
+
+    pub union Bits {
+        pub int: u32,
+        pub float: f32,
+    }
+
+    pub fn clean(a: u32, d: [u8; 4]) -> u32 {
+        let mut s = a.wrapping_mul(3);
+        for b in d {
+            s ^= u32::from(b);
+        }
+        assert!(s != 7, "seven");
+        s
+    }
+
+    pub fn dynamic(s: &dyn Shape) -> u32 {
+        s.area()
+    }
+
+    pub fn through_pointer(f: fn(u32) -> u32, x: u32) -> u32 {
+        f(x)
+    }
+
+    pub fn mapped(f: fn(u32) -> u32, x: Option<u32>) -> Option<u32> {
+        x.map(f)
+    }
+
+    /// Allocation and `std`'s own function pointers: neither is foreign code, or a
+    /// pointer call of this crate's.
+    pub fn collected(v: Vec<u32>) -> Box<Vec<(u32, bool)>> {
+        Box::new(v.into_iter().map(|c| (c, false)).collect())
+    }
+
+    pub fn hashed(k: u32) -> usize {
+        let mut m = HashMap::new();
+        m.insert(k, k);
+        m.len()
+    }
+
+    pub fn timed() -> u64 {
+        std::time::Instant::now().elapsed().as_secs()
+    }
+
+    pub fn spawned() {
+        std::thread::spawn(|| {});
+    }
+
+    pub fn caught(x: u8) -> bool {
+        std::panic::catch_unwind(|| assert!(x > 1)).is_ok()
+    }
+
+    pub fn root(x: f64) -> bool {
+        x.sqrt() > 2.0
+    }
+
+    pub fn product(x: f64, y: f64) -> f64 {
+        x * y
+    }
+
+    pub fn union(a: u32) -> f32 {
+        let b = Bits { int: a };
+        unsafe { b.float }
+    }
+
+    pub fn address(x: &u32) -> usize {
+        x as *const u32 as usize
+    }
+
+    extern "C" {
+        fn abs(x: i32) -> i32;
+    }
+
+    pub fn foreign(x: i32) -> i32 {
+        unsafe { abs(x) }
+    }
+
+    pub fn assembly() {
+        unsafe { std::arch::asm!("nop") }
+    }
+
+    pub fn even(n: u32) -> bool {
+        n == 0 || odd(n - 1)
+    }
+
+    pub fn odd(n: u32) -> bool {
+        n != 0 && even(n - 1)
+    }
+
+    pub fn depth(n: u32) -> u32 {
+        if n == 0 {
+            0
+        } else {
+            depth(n / 2) + 1
+        }
+    }
+
+    pub fn variant(x: Option<u32>) -> u32 {
+        match x {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    pub fn length(s: &[u8]) -> bool {
+        s.len() == 3
+    }
+
+    pub fn repeated(x: u8) -> [u8; 4] {
+        [x; 4]
+    }
+
+    pub fn text(x: u32) -> String {
+        x.to_string()
+    }
+
+    pub fn formatted(x: u32) {
+        assert!(x < 10, "too large: {x}");
+    }
+
+    pub fn pushed(v: &mut Vec<u8>, x: u8) {
+        v.push(x);
+    }
+
+    pub fn sorted(mut d: [u8; 8]) -> [u8; 8] {
+        d.sort_by(|a, b| b.cmp(a));
+        d
+    }
+}
+
 /// The input's first byte picks the function; the rest are its arguments.
 pub fn run(data: &[u8]) {
     let mut input = Input::new(data);

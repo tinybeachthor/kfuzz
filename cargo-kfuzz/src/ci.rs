@@ -16,6 +16,9 @@
 //!    reason, and every changed function no run called. Warnings, unless `--strict`,
 //!    which makes each one a finding.
 //!
+//! 5. **Blind spots.** Where the analysis of a changed function loses track (see `lint`):
+//!    a warning, or a finding if `kfuzz.toml` denies its category.
+//!
 //! Exit status: 0 nothing found, 2 a finding, 1 an error. Under GitHub Actions
 //! (`GITHUB_ACTIONS=true`) findings and warnings are also printed as annotations.
 
@@ -28,10 +31,11 @@ use std::time::Duration;
 use kfuzz_concolic::closure;
 use kfuzz_concolic::coverage::Coverage;
 use kfuzz_concolic::memory::Memory;
-use kfuzz_concolic::sites::{Function, Sites};
+use kfuzz_concolic::sites::{BlindSpot, Function, Kind, Sites};
 use serde_json::{json, Value};
 
 use crate::explore::{self, Ctx, Explored, Plan, Steer, Stop};
+use crate::lint;
 use crate::snapshot::{self, Change};
 use crate::{absolute, auto, concolic_bin, corpus_dir, libafl_bin, run_jobs, state_dir, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
 
@@ -205,6 +209,21 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
         findings += open;
     }
 
+    // 5. blind spots of the changed functions: a denied one is a finding
+    let spots: Vec<&BlindSpot> = ctx.blind.iter().filter(|s| changed_names.contains(s.func.as_str())).collect();
+    let mut denied = 0;
+    for s in spots.iter().filter(|s| s.category.kind() == Kind::Code) {
+        let forbidden = lint::denied(&ctx.config, &ctx.krate, s);
+        denied += usize::from(forbidden);
+        let at = location(&ctx, closure::span_start(&s.span));
+        notes.blind(forbidden, at.as_ref().map(|(p, l, c)| (p.as_path(), *l, *c)), s.category.code(), &format!("{}: {}", closure::display_name(&s.func), lint::message(s)));
+    }
+    findings += denied;
+    if !changed.is_empty() {
+        println!();
+        print!("{}", lint::render(&spots, &ctx.config, &ctx.krate, &ctx.root).replace("blind spots in", "blind spots of changed functions in"));
+    }
+
     let result = if findings > 0 {
         "FAIL"
     } else if failed > 0 {
@@ -219,6 +238,7 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
         "replay": replayed,
         "explored": explored,
         "closure": explore::report_json(&report, &ctx),
+        "blind_spots": lint::to_json(&spots, &ctx.config, &ctx.krate, &ctx.root),
         "strict": o.strict,
         "findings": findings,
         "result": result,
@@ -227,7 +247,7 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
     explore::write_json(&path, &doc)?;
     println!();
     println!(
-        "ci: {result}: {changes_total} behaviour change(s), {} crash(es), {open} untaken branch direction(s) in changed code{}; report: {}",
+        "ci: {result}: {changes_total} behaviour change(s), {} crash(es), {denied} denied blind spot(s), {open} untaken branch direction(s) in changed code{}; report: {}",
         explored.iter().filter(|e| e["stop"] == "crash").count(),
         if o.strict { " (--strict: each is a finding)" } else { " (warnings; --strict makes them findings)" },
         path.display()
@@ -391,6 +411,10 @@ impl Notes {
 
     fn error(&self, at: Option<(&Path, u32, u32)>, title: &str, msg: &str) {
         self.print("error", at, title, msg);
+    }
+
+    fn blind(&self, denied: bool, at: Option<(&Path, u32, u32)>, category: &str, msg: &str) {
+        self.print(if denied { "error" } else { "warning" }, at, &format!("kfuzz: {}{category}", if denied { "denied " } else { "" }), msg);
     }
 
     fn unreached(&self, strict: bool, at: Option<(&Path, u32, u32)>, msg: &str) {

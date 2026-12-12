@@ -11,11 +11,17 @@
 //! anything that is not a function body. A statement the rewrite does not model but
 //! that writes a place gets a `clobber` for it, so that a stale symbolic value never
 //! survives an overwrite.
+//!
+//! Every place where that happens to something input could matter to, and every use of a
+//! feature that makes runs differ, goes to the inventory as a blind spot (`B` lines, see
+//! `kfuzz_sym::blind`).
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
+use kfuzz_sym::blind::Category;
 use kfuzz_sym::trace::{cast, check, op, un};
 use kfuzz_sym::trace::ty as tycode;
 use rustc_abi::{FieldIdx, VariantIdx};
@@ -113,11 +119,16 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
             cur: START_BLOCK,
             stmts: Vec::new(),
             si: SourceInfo::outermost(body.span),
+            def_id: def_id.to_def_id(),
             fn_hash: fn_id(tcx, def_id.to_def_id()),
             fn_name: tcx.def_path_str(def_id.to_def_id()),
             arg_count: body.arg_count,
             scopes: body.source_scopes.clone(),
+            seen: BTreeSet::new(),
+            own_fn_ptr: has_own_fn_ptr(tcx, def_id),
+            cold: false,
         };
+        b.inlined_calls();
         b.run();
         (b.blocks, b.decls)
     };
@@ -130,11 +141,12 @@ pub fn function<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, orig: &Body<'tcx>) 
 /// likely runs, through `std` or an executor), as `C` lines: the call graph that
 /// `explore` and `ci` steer the fuzzer by. A trait method is resolved to its
 /// implementation where the types say which one it is (a closure called through
-/// `Fn::call`, a trait impl); calls through `dyn` or a generic parameter are not.
+/// `Fn::call`, a trait impl); calls through `dyn` or a generic parameter are not. A
+/// function that calls itself has an edge to itself (that is how recursion is found).
 fn call_graph<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) {
     let caller = fn_id(tcx, def_id);
     let env = ty::TypingEnv::post_analysis(tcx, def_id);
-    let mut callees = std::collections::BTreeSet::new();
+    let mut callees = BTreeSet::new();
     for data in body.basic_blocks.iter() {
         for st in &data.statements {
             if let StatementKind::Assign(b) = &st.kind {
@@ -164,14 +176,15 @@ fn call_graph<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) {
             callees.insert(fn_id(tcx, c));
         }
     }
-    for c in callees.into_iter().filter(|&c| c != caller) {
+    for c in callees {
         inventory(tcx, format!("{caller:x}\tC\t{c:x}"));
     }
 }
 
 /// One line per branch site of the crate, for `kfuzz-concolic` to learn the alternatives
 /// of a `switchInt` and the source line of a site, one per instrumented function (`F`:
-/// its id, name and whole span), and one per call edge (`C`: caller and callee ids). The file is `<crate>.tsv`, or `<crate>.bin.tsv` for
+/// its id, name and whole span), one per call edge (`C`: caller and callee ids), and the
+/// blind spots (`B`, see [`Builder::blind`]). The file is `<crate>.tsv`, or `<crate>.bin.tsv` for
 /// a crate with a `main`: a package's `src/main.rs` has the same crate name as its
 /// `src/lib.rs`, and would replace the library's inventory.
 fn inventory(tcx: TyCtxt<'_>, line: String) {
@@ -203,6 +216,70 @@ fn ty_code<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> u8 {
 
 fn scalar(code: u8) -> bool {
     tycode::kind(code) != tycode::OTHER
+}
+
+/// The category of a `std` (or random number) function whose effect is not the same from
+/// run to run, or is to stop a panic.
+fn unrepeatable(tcx: TyCtxt<'_>, id: DefId) -> Option<Category> {
+    let name = tcx.opt_item_name(id)?;
+    let krate = tcx.crate_name(id.krate);
+    let (krate, name) = (krate.as_str(), name.as_str());
+    if !matches!(krate, "std" | "core" | "rand" | "fastrand" | "getrandom") {
+        return None;
+    }
+    let path = tcx.def_path_str(id);
+    Some(match (krate, name) {
+        ("std" | "core", "catch_unwind") => Category::CatchUnwind,
+        ("std", "new") if path.ends_with("RandomState::new") => Category::Nondeterministic,
+        ("std", "now") if path.contains("Instant") || path.contains("SystemTime") => Category::Nondeterministic,
+        ("std", "spawn" | "spawn_scoped" | "spawn_unchecked") if path.contains("thread") => Category::Nondeterministic,
+        ("rand" | "fastrand" | "getrandom", "thread_rng" | "rng" | "random" | "from_entropy" | "from_os_rng" | "getrandom") => Category::Nondeterministic,
+        _ => return None,
+    })
+}
+
+/// Whether the function as written, inlined code aside, has a value that is or holds a
+/// function pointer. (The MIR cannot say: the inliner leaves temporaries of its own in
+/// the caller's scope.)
+fn has_own_fn_ptr(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    let types = tcx.typeck(def_id).node_types();
+    let found = types.items_in_stable_order().into_iter().any(|(_, t)| {
+        let mut walker = t.walk();
+        while let Some(part) = walker.next() {
+            match part.as_type().map(|t| t.kind()) {
+                Some(TyKind::FnPtr(..)) => return true,
+                // their generic arguments spell their signature as a pointer type
+                Some(TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::CoroutineClosure(..) | TyKind::FnDef(..)) => walker.skip_current_subtree(),
+                _ => {}
+            }
+        }
+        false
+    });
+    found
+}
+
+/// The blocks from which every path ends in a panic.
+fn cold_blocks(blocks: &IndexSlice<BasicBlock, BasicBlockData<'_>>) -> BTreeSet<BasicBlock> {
+    let mut cold = BTreeSet::new();
+    loop {
+        let before = cold.len();
+        for (bb, data) in blocks.iter_enumerated() {
+            let Some(term) = &data.terminator else { continue };
+            let panics = match &term.kind {
+                TerminatorKind::Call { target: None, .. } | TerminatorKind::Unreachable => true,
+                _ => {
+                    let mut next = term.successors().filter(|&s| !blocks[s].is_cleanup).peekable();
+                    next.peek().is_some() && next.all(|s| cold.contains(&s))
+                }
+            };
+            if panics {
+                cold.insert(bb);
+            }
+        }
+        if cold.len() == before {
+            return cold;
+        }
+    }
 }
 
 /// What follows a call: the block the hooks go in, the call's real successor, the
@@ -263,16 +340,25 @@ struct Builder<'a, 'tcx> {
     cur: BasicBlock,
     stmts: Vec<Statement<'tcx>>,
     si: SourceInfo,
+    def_id: DefId,
     fn_hash: u64,
     fn_name: String,
     arg_count: usize,
     /// The body's source scopes: where inlined code was called from.
     scopes: IndexVec<SourceScope, SourceScopeData<'tcx>>,
+    /// The blind spots already written: one per category and line.
+    seen: BTreeSet<(Category, String)>,
+    /// Whether the function itself, inlined code aside, holds a function pointer.
+    own_fn_ptr: bool,
+    /// Whether the current block can only end in a panic: what is lost there (mostly
+    /// building the message) does not matter to the search.
+    cold: bool,
 }
 
 impl<'a, 'tcx> Builder<'a, 'tcx> {
     fn run(&mut self) {
         let originals = self.blocks.len();
+        let cold = cold_blocks(&self.blocks);
         for i in 0..originals {
             let bb = BasicBlock::from_usize(i);
             if self.blocks[bb].is_cleanup {
@@ -281,6 +367,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             let stmts = std::mem::take(&mut self.blocks[bb].statements);
             let Some(term) = self.blocks[bb].terminator.take() else { continue };
             self.cur = bb;
+            self.cold = cold.contains(&bb);
             self.stmts = Vec::new();
             if bb == START_BLOCK {
                 self.si = term.source_info;
@@ -422,7 +509,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             // an enum's tag is written without a value: whatever was symbolic there is stale
             // (a coroutine's resume state is not data, and the place is the whole coroutine,
             // whose saved locals are where an `async fn` keeps its symbolic values)
-            StatementKind::SetDiscriminant { place, .. } if !matches!(self.place_ty(**place).kind(), TyKind::Coroutine(..)) => self.clobber(**place),
+            StatementKind::SetDiscriminant { place, .. } if !matches!(self.place_ty(**place).kind(), TyKind::Coroutine(..)) => {
+                self.blind(Category::SetDiscriminant, "");
+                self.clobber(**place)
+            }
             _ => {}
         }
     }
@@ -443,7 +533,19 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 self.clobber(dest);
                 self.copy(&Operand::Copy(*p), dest)
             }
-            Rvalue::Repeat(..) | Rvalue::Discriminant(_) | Rvalue::WrapUnsafeBinder(..) => self.clobber(dest),
+            Rvalue::Discriminant(p) => {
+                if matches!(self.place_ty(*p).kind(), TyKind::Adt(def, _) if def.is_enum()) {
+                    self.blind(Category::EnumDiscriminant, "");
+                }
+                self.clobber(dest)
+            }
+            Rvalue::Repeat(o, _) => {
+                if !matches!(o, Operand::Constant(_)) {
+                    self.blind(Category::ArrayRepeat, "");
+                }
+                self.clobber(dest)
+            }
+            Rvalue::WrapUnsafeBinder(..) => self.clobber(dest),
             // pointers and references are never symbolic
             Rvalue::Ref(..) | Rvalue::Reborrow(..) | Rvalue::RawPtr(..) | Rvalue::ThreadLocalRef(_) => {}
         }
@@ -460,6 +562,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         let (xt, yt) = (self.operand_ty(x), self.operand_ty(y));
         let (ca, cb) = (ty_code(self.tcx, xt), ty_code(self.tcx, yt));
         let (true, true) = (scalar(ca), scalar(cb)) else { return self.clobber(dest) };
+        if tycode::kind(ca) == tycode::FLOAT && matches!(opc, op::ADD | op::SUB | op::MUL | op::DIV | op::REM) {
+            // once per function: it is about the function, not the line
+            if !self.seen.iter().any(|(c, ..)| *c == Category::Float) {
+                self.blind(Category::Float, "");
+            }
+        }
         let (Some((a, ak)), Some((bb, bk))) = (self.operand_addr(x), self.operand_addr(y)) else { return self.clobber(dest) };
         let meta = u32::from(opc) | u32::from(ca) << 8 | u32::from(cb) << 16 | u32::from(u8::from(ak) | u8::from(bk) << 1) << 24;
         let meta = Operand::const_from_scalar(self.tcx, self.tcx.types.u32, Scalar::from_u32(meta), self.si.span);
@@ -484,7 +592,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         let opc = match u {
             UnOp::Not => un::NOT,
             UnOp::Neg => un::NEG,
-            UnOp::PtrMetadata => return self.clobber(dest),
+            UnOp::PtrMetadata => {
+                // inlined `std` reads lengths all over; only `len` and `is_empty` are
+                // the code under test asking for one
+                if self.innermost_inlined().is_none_or(|f| matches!(self.tcx.opt_item_name(f).as_ref().map(|n| n.as_str()), Some("len" | "is_empty"))) {
+                    self.blind(Category::SliceLength, "");
+                }
+                return self.clobber(dest);
+            }
         };
         if !scalar(ca) {
             return self.clobber(dest);
@@ -507,6 +622,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             CastKind::FloatToFloat => cast::FLOAT_TO_FLOAT,
             // the same bytes under another type
             CastKind::Transmute => return self.copy(x, dest),
+            // a `&T` to `&dyn Trait` and the like lose nothing; std's own pointer
+            // plumbing, inlined, is not something the code under test chose
+            CastKind::PtrToPtr | CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance | CastKind::FnPtrToPtr if !self.inlined() => {
+                self.blind(Category::PointerCast, "");
+                return self.clobber(dest);
+            }
             _ => return self.clobber(dest),
         };
         if !scalar(ca) || !scalar(cd) {
@@ -529,6 +650,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             AggregateKind::Adt(def, variant, ..) => {
                 let adt = tcx.adt_def(*def);
                 if adt.is_union() {
+                    if !self.inlined() {
+                        self.blind(Category::Union, &tcx.def_path_str(*def));
+                    }
                     return;
                 }
                 if adt.is_enum() {
@@ -563,6 +687,127 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         match self.operand_ty(func).kind() {
             TyKind::FnDef(id, _) => self.tcx.crate_name(id.krate).as_str() == "kfuzz_sym",
             _ => false,
+        }
+    }
+
+    /// The function the current statement was written in, when the inliner copied it here.
+    fn innermost_inlined(&self) -> Option<DefId> {
+        let mut scope = Some(self.si.scope);
+        while let Some(data) = scope.and_then(|sc| self.scopes.get(sc)) {
+            if let Some((instance, _)) = data.inlined {
+                return Some(instance.def_id());
+            }
+            scope = data.parent_scope;
+        }
+        None
+    }
+
+    fn inlined(&self) -> bool {
+        self.innermost_inlined().is_some()
+    }
+
+    // --- blind spots ---------------------------------------------------------------
+
+    /// Records that the analysis loses track at the current statement.
+    fn blind(&mut self, category: Category, detail: &str) {
+        if self.cold {
+            return;
+        }
+        let at = self.describe();
+        if self.seen.insert((category, at.clone())) {
+            inventory(self.tcx, format!("{:x}\tB\t{}\t{at}\t{detail}", self.fn_hash, category.code()));
+        }
+    }
+
+    /// The blind spots that show only in what the inliner brought in: `HashMap::new()`
+    /// may leave no call behind, but the scopes still name the functions it ran.
+    fn inlined_calls(&mut self) {
+        let outer = self.si;
+        let found: Vec<(Category, DefId, SourceInfo)> = self
+            .scopes
+            .iter()
+            .filter_map(|data| {
+                let (instance, call) = data.inlined?;
+                let id = instance.def_id();
+                let si = SourceInfo { span: call, scope: data.parent_scope.unwrap_or(outer.scope) };
+                Some((unrepeatable(self.tcx, id)?, id, si))
+            })
+            .collect();
+        for (category, id, si) in found {
+            self.si = si;
+            let detail = self.tcx.def_path_str(id);
+            self.blind(category, &detail);
+        }
+        self.si = outer;
+    }
+
+    /// What is lost at a call the replay does not follow into.
+    fn blind_call(&mut self, func: &Operand<'tcx>, args: &[Spanned<Operand<'tcx>>], dest: Place<'tcx>, diverges: bool) {
+        let tcx = self.tcx;
+        let fty = self.operand_ty(func);
+        let (id, generics) = match fty.kind() {
+            TyKind::FnDef(id, generics) => (*id, generics.skip_binder()),
+            // in inlined code the pointer is `std`'s own (thread locals, in-place
+            // collection), unless the function has one of its own to pass in
+            TyKind::FnPtr(..) if self.inlined() && !self.own_fn_ptr => return,
+            TyKind::FnPtr(..) => return self.blind(Category::FnPtr, ""),
+            _ => return,
+        };
+        let callee = if tcx.trait_of_assoc(id).is_none() {
+            id
+        } else {
+            let env = ty::TypingEnv::post_analysis(tcx, self.def_id);
+            match ty::Instance::try_resolve(tcx, env, id, generics) {
+                Ok(Some(inst)) => match inst.def {
+                    ty::InstanceKind::Item(d) | ty::InstanceKind::Intrinsic(d) => d,
+                    ty::InstanceKind::Virtual(..) => return self.blind(Category::DynCall, &tcx.def_path_str(id)),
+                    ty::InstanceKind::Shim(ty::ShimKind::FnPtr(..)) => return self.blind(Category::FnPtr, ""),
+                    _ => return,
+                },
+                // a call on a type parameter: which function it is depends on the caller
+                _ => return,
+            }
+        };
+        let path = tcx.def_path_str(callee);
+        if tcx.is_foreign_item(callee) && crate::instrumented(tcx.crate_name(callee.krate).as_str()) {
+            return self.blind(Category::Ffi, &path);
+        }
+        if let Some(category) = unrepeatable(tcx, callee) {
+            return self.blind(category, &path);
+        }
+        // debug assertions of `std`, its allocator and growing a buffer move no values
+        // of the program's, and neither do the SIMD and pointer arithmetic that inlined
+        // containers and iterators are made of
+        if crate::instrumented(tcx.crate_name(callee.krate).as_str()) || diverges || path.ends_with("precondition_check") || path.contains("raw_vec::") || path.contains("::__rust_") {
+            return;
+        }
+        if self.inlined() && (path.starts_with("std::arch::") || path.starts_with("core::arch::") || path.contains("::ptr_offset_from")) {
+            return;
+        }
+        let ret = self.place_ty(dest);
+        if ret.walk().filter_map(|a| a.as_type()).any(|t| matches!(t.kind(), TyKind::Adt(d, _) if tcx.item_name(d.did()).as_str() == "RandomState")) {
+            return self.blind(Category::Nondeterministic, &path);
+        }
+        let tys: Vec<Ty<'tcx>> = args.iter().map(|a| self.operand_ty(&a.node)).collect();
+        let float = |t: Ty<'tcx>| matches!(t.peel_refs().kind(), TyKind::Float(_));
+        if tys.iter().any(|&t| float(t)) && (float(ret) || ret.is_bool()) {
+            return self.blind(Category::FloatMath, &path);
+        }
+        if tcx.is_foreign_item(callee) {
+            return self.blind(Category::Ffi, &path);
+        }
+        // nothing of the input can be in constants and `()`
+        if self.returns_pin(dest) || args.iter().all(|a| matches!(a.node, Operand::Constant(_)) || self.operand_ty(&a.node).is_unit()) {
+            return;
+        }
+        // Lost: a result that could hold input (pointers are never symbolic, and what
+        // they point to keeps its own shadow), what is written through `&mut`, and the
+        // parameters of a closure called back from there.
+        let result = !(ret.is_unit() || ret.is_never() || ret.is_ref() || ret.is_raw_ptr());
+        let written = tys.iter().any(|t| matches!(t.kind(), TyKind::Ref(_, _, ty::Mutability::Mut) | TyKind::RawPtr(_, ty::Mutability::Mut)));
+        let calls_back = tys.iter().any(|t| matches!(t.peel_refs().kind(), TyKind::Closure(..)));
+        if result || written || calls_back {
+            self.blind(Category::OpaqueCall, &path);
         }
     }
 
@@ -657,6 +902,13 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     fn terminator(&mut self, mut term: Terminator<'tcx>) {
         let here = self.cur;
         let mut post: Option<PostCall<'tcx>> = None;
+        match &term.kind {
+            TerminatorKind::Call { func, args, destination, target, .. } if !self.is_hook(func) && self.model(func, args, *destination).is_none() => {
+                self.blind_call(func, args, *destination, target.is_none())
+            }
+            TerminatorKind::InlineAsm { .. } => self.blind(Category::InlineAsm, ""),
+            _ => {}
+        }
         match &mut term.kind {
             TerminatorKind::SwitchInt { discr, targets } => {
                 let t = self.operand_ty(discr);

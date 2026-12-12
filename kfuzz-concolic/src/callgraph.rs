@@ -70,6 +70,26 @@ impl CallGraph {
         self.ids.get(name).map_or(&[], |v| v.as_slice())
     }
 
+    /// The functions that can call themselves, directly or through others.
+    pub fn recursive(&self) -> BTreeSet<u64> {
+        let is_recursive = |f: u64| {
+            let mut seen = BTreeSet::new();
+            let mut queue = vec![f];
+            while let Some(g) = queue.pop() {
+                for &caller in self.callers.get(&g).map_or(&[][..], |v| v.as_slice()) {
+                    if caller == f {
+                        return true;
+                    }
+                    if seen.insert(caller) {
+                        queue.push(caller);
+                    }
+                }
+            }
+            false
+        };
+        self.callers.keys().copied().filter(|&f| is_recursive(f)).collect()
+    }
+
     /// The targets that some function of `from` reaches through calls (or is).
     pub fn within_reach(&self, from: &BTreeSet<u64>, targets: &BTreeSet<u64>) -> BTreeSet<u64> {
         targets.iter().copied().filter(|t| self.distances(&BTreeSet::from([*t])).keys().any(|f| from.contains(f))).collect()
@@ -127,6 +147,14 @@ mod tests {
         // from `check`, only what it calls (and itself) is within reach
         assert_eq!(g.within_reach(&BTreeSet::from([4]), &BTreeSet::from([3, 4, 5, 6])), BTreeSet::from([4, 5]));
         assert!(g.within_reach(&BTreeSet::new(), &BTreeSet::from([5])).is_empty());
+    }
+
+    #[test]
+    fn recursion_is_direct_or_through_others() {
+        // 1 → 1; 2 → 3 → 4 → 2; 5 → 2; 6 → 7
+        let mut g = CallGraph::default();
+        g.parse("1\tC\t1\n2\tC\t3\n3\tC\t4\n4\tC\t2\n5\tC\t2\n6\tC\t7\n");
+        assert_eq!(g.recursive(), BTreeSet::from([1, 2, 3, 4]));
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! a multi-threaded runtime's other threads run uninstrumented as far as the trace
 //! is concerned.
 
+pub mod blind;
 pub mod trace;
 
 use std::cell::RefCell;

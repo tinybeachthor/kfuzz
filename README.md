@@ -46,7 +46,7 @@ with a Kani proof pass; that has been removed. Nothing kfuzz prints is a proof.
 | `kfuzz-sym/` | the concolic runtime: the hooks the instrumented MIR calls, and the trace format |
 | `kfuzz-mir/` | `kfuzz-rustc`, a rustc driver that instruments MIR (its own workspace: it needs a nightly with `rustc-dev`) |
 | `kfuzz-concolic/` | replays a trace into an expression DAG, builds path constraints, solves them with Z3 over SMT-LIB |
-| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz`, `explore`, `ci` |
+| `cargo-kfuzz/` | orchestrator: `init` (auto-harness discovery through rustdoc JSON), `fuzz`, `explore`, `ci`, `lint` |
 | `demo/` | three functions (one clean, two with bugs), plus the generated `fuzz/` with a committed corpus and snapshots |
 | `bench/` | harnesses for comparing engines, and `scripts/bench-engines.sh` |
 
@@ -75,6 +75,7 @@ cargo kfuzz fuzz --harness parse::header  # one target: its name, `module::name`
 cargo kfuzz explore --time 120            # rounds until nothing new, then the closure report
 cargo kfuzz explore --record              # ... and snapshot what each corpus input does
 cargo kfuzz ci --base origin/main         # what a pull request runs (see CI)
+cargo kfuzz lint                          # where the analysis loses track (see Blind spots)
 cargo kfuzz init --ci                     # also write .github/workflows/kfuzz.yml
 ```
 
@@ -156,6 +157,8 @@ nightly writes another.
   skip = ["internal::dangerous"]    # never fuzz these
   expect_panic = ["parse::strict"]  # panics are not findings (as with `# Panics`)
   expect_hang = ["serve"]           # an async fn that is not meant to complete
+  deny = ["dyn-call", "ffi"]        # blind spots that fail `lint` and `ci` (see Blind spots)
+  allow = ["ffi::wrapper"]          # functions `deny` does not apply to
   ```
 
   Paths are relative to the crate root; `crate::` and the crate's own name in
@@ -551,7 +554,7 @@ The generated targets record this themselves (`kfuzz::outcome`): run with
 formats return values, so fuzzing pays nothing for it. Commit the corpus and the
 snapshots: they are what `ci` compares against.
 
-**CI** (`cargo kfuzz ci --base REF`). What a pull request runs, in four steps:
+**CI** (`cargo kfuzz ci --base REF`). What a pull request runs, in five steps:
 
 1. **Replay.** Every committed corpus runs against its snapshot. An input that
    does something else now, or a new input that fails, is a finding, named with
@@ -571,6 +574,9 @@ snapshots: they are what `ci` compares against.
    every changed function no run called. A one-line change in a 700-line state
    machine lists its own decisions, not the whole function's. Warnings, unless
    `--strict`, which makes each a finding.
+5. **Blind spots** of the changed functions (see below). A warning, or a finding
+   if `kfuzz.toml` denies its category. This covers every such place in a changed
+   function, not only the ones the change added.
 
 Exit status: `0` nothing found, `2` a finding, `1` an error. The full report is
 `.kfuzz/ci/report.json`. Under GitHub Actions (`GITHUB_ACTIONS=true`) each
@@ -599,6 +605,69 @@ The replay caught the changed results (the inputs whose two values differ by an
 odd number), and exploring the changed function found the overflow the `+ 1`
 brings in when the two values are far apart.
 
+**Blind spots** (`cargo kfuzz lint`). Some Rust features hide a branch from the
+solver, make it slow, or make a run not repeat. `kfuzz-rustc` records where the
+crate under test uses them, with the line. `lint` lists them after building the
+concolic targets (it runs nothing and needs no `z3`), exits `2` if one is denied,
+and writes `.kfuzz/lint/report.json`. `ci` checks the changed functions, and
+`explore` puts them in its report.
+
+| category (deniable) | what is meant |
+|---|---|
+| `opaque-call` | a call into code that is not instrumented (`std` the inliner left alone, dependencies) whose result, `&mut` writes or closure calls are lost |
+| `dyn-call`, `fn-ptr` | a call through `dyn Trait` or a function pointer: no call-graph edge to steer by |
+| `ffi`, `inline-asm` | not visible at all |
+| `nondeterministic` | `HashMap`/`HashSet` with the default hasher, `Instant::now`, `SystemTime::now`, spawning a thread, unseeded `rand` |
+| `float-math` | `sqrt`, `sin`, `powf`, `max` and the rest: not modelled |
+| `float` | float arithmetic: modelled, but Z3 is slow on it (once per function) |
+| `catch-unwind` | unwind paths are not instrumented |
+| `recursion` | a function that can call itself: path constraints grow with the depth |
+| `union`, `pointer-cast` | the value is not followed |
+
+Four more are gaps in kfuzz, not in your code. They are counted and listed in the
+JSON report, and cannot be denied: `enum-discriminant` (a `match` on an enum with
+data, `Option` and `Result` included, does not depend on the input as far as the
+replay sees), `slice-length` (`s.len()` of a slice or `str` is concrete),
+`array-repeat` (`[x; n]`) and `set-discriminant`.
+
+```toml
+# kfuzz.toml: a reasonable start for code that should be checkable
+deny = ["nondeterministic", "dyn-call", "fn-ptr", "ffi", "inline-asm", "catch-unwind"]
+allow = ["platform::clock"]   # a function, and its closures, that may
+```
+
+`opaque-call` is the one to try before denying: formatting and `HashMap` methods
+are such calls. An unknown category in `deny` is an error.
+
+What this does not see: anything inside a dependency (the call to it is
+`opaque-call`), a call on a generic type parameter (which function it is depends
+on the caller), other sources of nondeterminism (files, environment, sockets,
+addresses), and what happens only on the way to a panic. A clean `lint` is not a
+statement about correctness.
+
+What needs only the source text is better left to rustc and clippy, which check
+it without a build of kfuzz's:
+
+```toml
+# Cargo.toml
+[lints.rust]
+unsafe_code = "forbid"
+```
+
+```toml
+# clippy.toml
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "a different order every run: use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "a different order every run: use BTreeSet" },
+    { path = "std::time::Instant", reason = "take the time as an argument" },
+    { path = "std::time::SystemTime", reason = "take the time as an argument" },
+]
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "kfuzz explores one thread: use async tasks" },
+    { path = "std::panic::catch_unwind", reason = "return a Result" },
+]
+```
+
 **Default engine stays `libfuzzer`, and `--concolic` stays opt-in.** It needs a
 nightly with `rustc-dev` and `z3`, builds every target twice, and has been run
 only on macOS and on small harnesses. Use `--engine libafl` when the bug is
@@ -613,9 +682,9 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
 
 | piece | state |
 |---|---|
-| `cargo-kfuzz` | 51 unit tests and 30 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`; and 1 for `explore` on a fixture crate that does not use kfuzz, through the real driver and z3: a fixpoint, the two open directions with their reasons, a minimized corpus, and a second run that ends after one round; and 1 for `ci` on a fixture git repository with three pull requests: a refactor passes, a changed result fails with the input and both outputs, also as a GitHub annotation, `--accept` rewrites the snapshot and the next run passes, and a new branch behind a CRC is reported with its line and reason, a failure only with `--strict`; `init --ci`'s workflow is checked there too). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `init` and `fuzz` run for real with both engines on the demo; `explore` on the demo and `bench/` (every planted bug found; the open directions are the ones described under Exploration). `ci` on the demo: the committed corpus (16 inputs) replays clean, and a one-character change to `midpoint` fails with 4 changed results and an overflow (see CI). The generated workflow parses as YAML; it has not run on GitHub. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Tried on one real crate (the "a real crate" row). |
+| `cargo-kfuzz` | 51 unit tests and 30 integration tests pass (the parallel `fuzz` runner against a fake fuzzer: timing, the job cap, summaries, interrupts, exit status, the removed Kani options; `--engine libafl` against a fake cargo: the build command, the run command, crash and failed-build handling, the generated crate; and 5 on a real fixture crate with the real nightly's rustdoc: which functions become auto-harnesses, the skip reasons, the generated sources including the async ones, `kfuzz.toml`, stale-file cleanup, selecting a target by name or path, and the tokio cfg that `fuzz` hands to `cargo fuzz`; and 1 for `explore` on a fixture crate that does not use kfuzz, through the real driver and z3: a fixpoint, the two open directions with their reasons, a minimized corpus, and a second run that ends after one round; and 1 for `ci` on a fixture git repository with four pull requests: a refactor passes, a changed result fails with the input and both outputs, also as a GitHub annotation, `--accept` rewrites the snapshot and the next run passes, and a new branch behind a CRC is reported with its line and reason, a failure only with `--strict`, and a new `HashMap` is warned about, then fails `ci` and `lint` once denied and passes once allowed; `init --ci`'s workflow is checked there too). Clippy is clean for these crates; it reports 2 lints in `demo/src/lib.rs` that predate this work. `lint` on the demo finds nothing the code can avoid; on a copy of `kfuzz-concolic` (16 auto-harnesses) it finds 371 such places, 341 of them `opaque-call`, and 341 `enum-discriminant` gaps. `init` and `fuzz` run for real with both engines on the demo; `explore` on the demo and `bench/` (every planted bug found; the open directions are the ones described under Exploration). `ci` on the demo: the committed corpus (16 inputs) replays clean, and a one-character change to `midpoint` fails with 4 changed results and an overflow (see CI). The generated workflow parses as YAML; it has not run on GitHub. Auto-harnesses were run for real once, on a scratch crate of 17 public functions (macOS arm64, `--engine libafl`, 20 s each): 9 became targets, 8 were skipped with a reason, and the fuzzer found the 5 planted bugs (two overflows, two divisions by zero, a magic-number panic inside a `Vec<u8>`) and reported nothing for the other 4 (a `# Panics` function, a contract-filtered function, two clean ones). Async was run for real on two scratch crates (macOS arm64): one with seven async targets, where `--engine libafl` found six bugs within a second each (an overflow after a 30 s virtual sleep, a `select!` race that needs one input value and one scheduler seed, a mutex locked twice, a channel nobody sends on, an `unwrap` in a function returning `impl Future`, a division by zero in a hand-written async harness) and left the `expect_hang` target clean; and one with no Tokio dependency at all, whose overflow was found. The race crash replayed 40 times out of 40 on the libFuzzer-engine binary (`cargo fuzz`), and 40 different seeds with the same argument took both `select!` branches. Tried on one real crate (the "a real crate" row). |
 | `kfuzz-libafl` | 53 unit tests (command line, file naming and corpus writing, compare narrowing, the plateau gate and fixpoint, the comparison hooks' ordered buffer, the scheduler's weights and weighted pick, and the solver against synthetic programs: linear, smooth, hash-like, path preservation, budget, a field cut off by the end of the input, multi-byte fields, and `sqrt(x) * 3 == 12` from a NaN and from 20 random starts). The gradient stage was run only on `bench/` (see Engines). Run for real on the demo through `cargo kfuzz fuzz --engine libafl` (macOS arm64, LibAFL 0.16.1): both crashes found within a second, the clean harness runs clean (`Done N runs`), exit status 2 on a crash, replaying a crash file exits 77, `-runs=0` only runs the corpus, and an interrupt leaves no process behind. Not verified: Linux, a large crate, long runs (memory), a crash that is not a panic (stack overflow, abort). |
-| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 9 unit tests of the runtime (trace format, recording) and 55 of the replay, solver and closure report (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash; the concolic memory file, coverage and minimization, function extents, the reasons and the report's text; call-graph distances and the focus file; float comparisons followed through calls and `!`, and the float order). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`), and checks the call graph it wrote (direct calls, an `async fn` to its coroutine, a poll to the coroutine's body); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a large crate, long runs. |
+| concolic (`kfuzz-sym`, `kfuzz-mir`, `kfuzz-concolic`) | 10 unit tests of the runtime (trace format, recording, the blind-spot codes) and 56 of the replay, solver and closure report (expression folding and evaluation, overflow flags checked exhaustively on 8-bit values, casts, floats, calls, shadow memory, three-way compares, `min`/`max`; 900 random expressions printed as SMT-LIB and checked against Z3; Z3 regressions such as the rolling hash; the concolic memory file, coverage and minimization, function extents, the reasons and the report's text; blind-spot lines; recursion; call-graph distances and the focus file; float comparisons followed through calls and `!`, and the float order). The driver has no unit tests: an end-to-end test builds a fixture crate through `kfuzz-rustc`, traces, replays and solves until it reaches each of 11 planted panics by its own message (arithmetic, calls through a struct, an array, an overflow check, a float, a rolling hash over by-value array iteration, an enum `match`, a signed multiply, an `async fn` polled by hand, a `Vec<u8>`, `min`/`max`), and checks the call graph it wrote (direct calls, an `async fn` to its coroutine, a poll to the coroutine's body) and the blind spots (a function per category, on its line, a function with none, and recursion); it skips itself without `rustc-dev` or `z3`. Run for real through `cargo kfuzz fuzz --engine libafl --concolic` on `bench/` (see Engines) and on a Tokio scratch crate: an `async fn` that panics when `a * b == K` after a virtual `sleep` was found by the concolic stage within 190 executions, and not by the gradient stage. Not verified: Linux, a large crate, long runs. |
 | `kfuzz` runtime | 9 unit tests (byte decoding, including `Vec`/`String`/`Box`, length capping and invalid UTF-8; the outcome lines: escaping, cutting long values, `Debug` or `(no Debug)` chosen at compile time), 3 tests of the derive and 4 of `expecting_panic` (a panic is swallowed, a contract violation is not, the previous hook still reports everything else), and for async 10 tests of `rt::block_on` (virtual time, task order, a hang after one virtual hour, a lost wakeup, seeded `select!` replay) and 5 of the generated async contracts and harnesses. |
 | `kfuzz-macros` | 26 unit tests check the expansion (generated items, parameter order, the derive for structs, enums and generics, error messages), and 14 behavioural tests in `kfuzz/tests/macros.rs` compile and run the generated code under `deny(warnings)`. |
 | a real crate | `miniz_oxide` 0.9.1 (a DEFLATE/zlib implementation, 7,300 lines, one dependency; macOS arm64, from the local cargo registry, with its two optional `rustc-std-workspace-*` dependencies removed from the scratch copy's manifest so it resolves offline). `init`: 15 auto-harnesses, 29 public functions skipped with a reason (methods, types without `Arbitrary`, generics). `explore --time 60 -j 4`: 9 harnesses at a fixpoint, 6 out of time, no crash; 872 of 1,685 branch directions taken (52%) in 86 of 126 functions, 606 of 722 checks reached and 73 of them with no failing input found. No bug found, which is what a mature, heavily fuzzed crate should give. Most of what stays open is `not-input-dependent` (322 of 513; a `flags` argument the wrapper fixes, the `match state` of the inflate state machine, whose dispatch follows from the path, not from the input) and functions no harness calls (319: `Debug` impls, streaming and compressor-state APIs). The `decompress_to_vec` harness took 327 directions in 60 s and 328 in 120 s: it plateaus, and its concolic stage answered 83 of 88 questions unsat, most of them checks (no input makes the bounds or overflow check fail on the path asked). `ci` on a git repository of the crate, base with 244 corpus inputs and 4 recorded snapshots: a one-line equivalent rewrite of the stored-block length check passes (0 changes in 244 replays, the 4 harnesses that enter the function explored); rejecting empty stored blocks fails with 3 changed results, each naming the input and `FailedCannotMakeProgress` becoming `Failed`, exit 2. Two kfuzz problems showed up and are fixed: a crate that does not mention kfuzz could not be fuzzed (the fuzz crate asked crates.io for `kfuzz`), and `ci` listed every untaken direction of a changed function (59 for the one-line change) instead of those at the changed lines. |
@@ -662,7 +731,9 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   out concrete, and a condition on it cannot be solved. An `&mut` passed to such a
   function makes the pointee concrete too. There are no symbolic addresses: `a[i]`
   with an input-dependent `i` reads the element `i` happened to pick (the bounds
-  check on `i` is still solved). A collection's length is a counter, not a
+  check on `i` is still solved). Which variant an enum with data is (a `match`
+  on an `Option` or a `Result`) is not followed, nor is the length of a slice or
+  `str`. A collection's length is a counter, not a
   function of the input: a condition on `v.len()` is reached through the
   decoding loop, one more element per solved run. Arithmetic in generic code on type parameters goes
   through trait calls and is concrete unless the implementation is instrumented.
