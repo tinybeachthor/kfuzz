@@ -24,7 +24,7 @@ use kfuzz_concolic::replay::{replay, Dir};
 use kfuzz_concolic::sites::{self, Function, Sites};
 use serde_json::{json, Value};
 
-use crate::{absolute, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, discover, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, snapshot, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
+use crate::{absolute, auto, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, discover, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, snapshot, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
 
 /// How long one traced run of a corpus entry may take.
 const TRACE_LIMIT: Duration = Duration::from_secs(10);
@@ -146,8 +146,18 @@ pub fn setup(o: &Opts, cmd: &str) -> Result<(Vec<FuzzJob>, Ctx), String> {
     // the `#[kfuzz::harness]` functions are test glue, not the crate's code
     let glue: HashSet<String> = discover::find(&o.root)?.iter().map(|h| h.qualified()).collect();
     let mut mine = Sites::load_crate(&inv, &krate);
-    mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
     let mut functions = sites::functions(&inv, &krate);
+    // the dependencies `kfuzz.toml` asks for are part of what is explored and reported
+    for extra in auto::Config::load(&root)?.instrument {
+        let name = extra.replace('-', "_");
+        let sites = Sites::load_crate(&inv, &name);
+        if sites.0.is_empty() {
+            eprintln!("warning: `{extra}` (`instrument` in kfuzz.toml) has no instrumented branches: is it a dependency, under that package name?");
+        }
+        mine.0.extend(sites.0);
+        functions.extend(sites::functions(&inv, &name));
+    }
+    mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
     functions.retain(|_, f| !glue.contains(&closure::display_name(&f.name)));
     let ctx = Ctx { all: Sites::load(&inv), mine, functions, root, krate };
     if ctx.mine.0.is_empty() {

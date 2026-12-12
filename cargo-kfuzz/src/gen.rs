@@ -46,8 +46,9 @@ pub const TOKIO_CFG: &str = "--cfg=tokio_unstable";
 pub const TOKIO_MARK: &str = "# kfuzz: async targets";
 
 /// `tokio`: some target is async, so kfuzz's `tokio` feature is on and Tokio is built
-/// with [`TOKIO_CFG`].
-pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, sym_dep: &str, harnesses: &[String], tokio: bool) -> String {
+/// with [`TOKIO_CFG`]. `extra`: dependencies instrumented like the crate under test
+/// (`instrument` in `kfuzz.toml`).
+pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, sym_dep: &str, harnesses: &[String], tokio: bool, extra: &[String]) -> String {
     let flags = SANCOV.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
     let feature = |dep: &str| if tokio { format!("[\"{dep}\", \"kfuzz/tokio\"]") } else { format!("[\"{dep}\"]") };
     let (libfuzzer_feats, libafl_feats) = (feature("dep:libfuzzer-sys"), feature("dep:kfuzz-libafl"));
@@ -72,7 +73,13 @@ pub fn cargo_toml(pkg: &str, kfuzz_dep: &str, libafl_dep: &str, sym_dep: &str, h
          # so that overflow and bounds checks are decisions the solver can flip.\n\
          [profile.{CONCOLIC_PROFILE}]\ninherits = \"release\"\ndebug-assertions = true\noverflow-checks = true\nincremental = false\n"
     );
-    for krate in [pkg.to_string(), "kfuzz".to_string(), format!("{pkg}-fuzz")] {
+    let mut crates = vec![pkg.to_string(), "kfuzz".to_string(), format!("{pkg}-fuzz")];
+    for e in extra {
+        if !crates.contains(e) {
+            crates.push(e.clone()); // a second table of the same name would not parse
+        }
+    }
+    for krate in crates {
         // kfuzz reads the cfg too: it decides whether `rt::block_on` seeds the scheduler
         let flags = if tokio && krate == "kfuzz" { format!("{flags}, \"{TOKIO_CFG}\"") } else { flags.clone() };
         t.push_str(&format!(
@@ -224,7 +231,7 @@ mod tests {
 
     #[test]
     fn async_targets_turn_on_kfuzz_tokio_and_seed_the_scheduler() {
-        let async_toml = cargo_toml("my-crate", "kfuzz = { path = \"../../kfuzz\" }", "kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }", "kfuzz-sym = { path = \"../../kfuzz-sym\" }", &["a".to_string()], true);
+        let async_toml = cargo_toml("my-crate", "kfuzz = { path = \"../../kfuzz\" }", "kfuzz-libafl = { path = \"../../kfuzz-libafl\", optional = true }", "kfuzz-sym = { path = \"../../kfuzz-sym\" }", &["a".to_string()], true, &[]);
         let v: toml::Table = async_toml.parse().expect("valid TOML");
         let feats = |k: &str| -> Vec<String> { v["features"][k].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect() };
         assert_eq!(feats("libafl"), ["dep:kfuzz-libafl", "kfuzz/tokio"]);
@@ -296,7 +303,20 @@ mod tests {
             "kfuzz-sym = { path = \"../../kfuzz-sym\" }",
             &["check_a".to_string(), "check_b".to_string()],
             false,
+            &[],
         )
+    }
+
+    #[test]
+    fn dependencies_asked_for_are_instrumented_too_once_each() {
+        let extra = ["demo-core".to_string(), "kfuzz".to_string()];
+        let t = cargo_toml("kfuzz-demo", "kfuzz = \"1\"", "kfuzz-libafl = \"1\"", "kfuzz-sym = \"1\"", &[], false, &extra);
+        let v: toml::Table = t.parse().expect("a crate named twice would give two tables of one name");
+        let pk = v["profile"][LIBAFL_PROFILE]["package"].as_table().unwrap();
+        let mut names: Vec<&str> = pk.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["demo-core", "kfuzz", "kfuzz-demo", "kfuzz-demo-fuzz"]);
+        assert_eq!(pk["demo-core"]["overflow-checks"].as_bool(), Some(true));
     }
 
     #[test]
