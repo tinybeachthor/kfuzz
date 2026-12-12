@@ -7,10 +7,14 @@
 //! Format, one record per line, tab-separated, sites in hex:
 //!   `c SITE DIR`                                  a direction some run took
 //!   `q SITE DIR ASKED SOLVED GUESSED UNSAT TIMEOUT BAD`  the answers to one question
+//!
+//! `DIR` is a switch value in hex, `*` for `otherwise` or `?` for the other way of a site
+//! the inventory does not know.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::replay::Dir;
 use crate::solve::Flip;
 use crate::z3::Verdict;
 
@@ -55,8 +59,26 @@ impl Outcome {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Memory {
-    pub covered: HashSet<(u64, u64)>,
-    pub outcomes: HashMap<(u64, u64), Outcome>,
+    pub covered: HashSet<(u64, Dir)>,
+    pub outcomes: HashMap<(u64, Dir), Outcome>,
+}
+
+fn parse_dir(s: &str) -> Option<Dir> {
+    match s {
+        "*" => Some(Dir::Otherwise),
+        "?" => Some(Dir::OtherWay),
+        _ => u128::from_str_radix(s, 16).ok().map(Dir::Value),
+    }
+}
+
+/// `None` for a direction no file holds.
+fn render_dir(d: Dir) -> Option<String> {
+    match d {
+        Dir::Value(v) => Some(format!("{v:x}")),
+        Dir::Otherwise => Some("*".into()),
+        Dir::OtherWay => Some("?".into()),
+        Dir::Entered => None,
+    }
 }
 
 impl Memory {
@@ -69,7 +91,7 @@ impl Memory {
         let mut m = Memory::default();
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
-            let (Some(site), Some(dir)) = (f.get(1).and_then(|s| u64::from_str_radix(s, 16).ok()), f.get(2).and_then(|s| u64::from_str_radix(s, 16).ok())) else { continue };
+            let (Some(site), Some(dir)) = (f.get(1).and_then(|s| u64::from_str_radix(s, 16).ok()), f.get(2).and_then(|s| parse_dir(s))) else { continue };
             match (f[0], f.len()) {
                 ("c", 3) => {
                     m.covered.insert((site, dir));
@@ -88,16 +110,18 @@ impl Memory {
 
     /// Sorted, so the same memory is the same file.
     pub fn render(&self) -> String {
-        let mut covered: Vec<&(u64, u64)> = self.covered.iter().collect();
+        let mut covered: Vec<&(u64, Dir)> = self.covered.iter().collect();
         covered.sort_unstable();
         let mut out = String::new();
         for (s, d) in covered {
-            out.push_str(&format!("c\t{s:x}\t{d:x}\n"));
+            let Some(d) = render_dir(*d) else { continue };
+            out.push_str(&format!("c\t{s:x}\t{d}\n"));
         }
-        let mut qs: Vec<(&(u64, u64), &Outcome)> = self.outcomes.iter().collect();
+        let mut qs: Vec<(&(u64, Dir), &Outcome)> = self.outcomes.iter().collect();
         qs.sort_unstable_by_key(|(k, _)| **k);
         for ((s, d), o) in qs {
-            out.push_str(&format!("q\t{s:x}\t{d:x}\t{}\t{}\t{}\t{}\t{}\t{}\n", o.asked, o.solved, o.guessed, o.unsat, o.timeout, o.bad));
+            let Some(d) = render_dir(*d) else { continue };
+            out.push_str(&format!("q\t{s:x}\t{d}\t{}\t{}\t{}\t{}\t{}\t{}\n", o.asked, o.solved, o.guessed, o.unsat, o.timeout, o.bad));
         }
         out
     }
@@ -127,7 +151,7 @@ mod tests {
     use crate::solve::Query;
 
     fn flip(input: bool, optimistic: bool, with_path: Verdict, without_path: Option<Verdict>, bad_model: bool) -> Flip {
-        Flip { query: Query { k: 0, alt: 0 }, loc: 1, dir: 0, what: What::Branch, input: input.then(Vec::new), optimistic, with_path, without_path, bad_model }
+        Flip { query: Query { k: 0, alt: 0 }, loc: 1, dir: Dir::Value(0), what: What::Branch, input: input.then(Vec::new), optimistic, with_path, without_path, bad_model }
     }
 
     #[test]
@@ -145,16 +169,18 @@ mod tests {
     #[test]
     fn a_memory_survives_its_file_and_merges_by_adding() {
         let mut m = Memory::default();
-        m.covered.insert((0xab, 1));
-        m.covered.insert((0xab, u64::MAX));
-        m.outcomes.insert((0xcd, 0), Outcome { asked: 3, solved: 0, guessed: 1, unsat: 2, timeout: 0, bad: 0 });
+        m.covered.insert((0xab, Dir::Value(1)));
+        m.covered.insert((0xab, Dir::Value(u128::MAX)));
+        m.covered.insert((0xab, Dir::Otherwise));
+        m.covered.insert((0xab, Dir::OtherWay));
+        m.outcomes.insert((0xcd, Dir::Value(0)), Outcome { asked: 3, solved: 0, guessed: 1, unsat: 2, timeout: 0, bad: 0 });
         let text = m.render();
         assert_eq!(Memory::parse(&text), m);
         assert_eq!(Memory::parse(&format!("junk\nq\tcd\t0\t1\n{text}c\tzz\t1\n")), m, "malformed lines are skipped");
         let mut twice = m.clone();
         twice.merge(&m);
         assert_eq!(twice.covered, m.covered);
-        assert_eq!(twice.outcomes[&(0xcd, 0)].asked, 6);
+        assert_eq!(twice.outcomes[&(0xcd, Dir::Value(0))].asked, 6);
         let dir = std::env::temp_dir().join(format!("kfuzz-memory-{}", std::process::id()));
         let path = dir.join("state.tsv");
         m.save(&path).unwrap();

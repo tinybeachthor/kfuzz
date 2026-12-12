@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use kfuzz_concolic::replay::Dir;
 use kfuzz_concolic::replay::replay;
 use kfuzz_concolic::sites::Sites;
 use kfuzz_concolic::solve::{plan, Solver};
@@ -118,7 +119,7 @@ fn trace(b: &Built, input: &[u8], scratch: &Path) -> (i32, String, kfuzz_sym::tr
 fn search(b: &Built, start: Vec<u8>, want: &str, scratch: &Path) -> Option<(Vec<u8>, usize)> {
     let sites = Sites::load(&b.inventory);
     let (mut queue, mut seen): (VecDeque<Vec<u8>>, HashSet<Vec<u8>>) = (VecDeque::from([start.clone()]), HashSet::from([start]));
-    let mut covered: HashSet<(u64, u64)> = HashSet::new();
+    let mut covered: HashSet<(u64, Dir)> = HashSet::new();
     let mut runs = 0;
     while let Some(input) = queue.pop_front() {
         runs += 1;

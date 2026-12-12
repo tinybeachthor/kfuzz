@@ -16,7 +16,7 @@ use kfuzz_sym::trace::{check, ty};
 
 use crate::coverage::Coverage;
 use crate::memory::{Memory, Outcome};
-use crate::replay::OTHERWISE;
+use crate::replay::Dir;
 use crate::sites::{Site, SiteKind, Sites};
 
 /// Why a direction was not taken, from the strongest evidence down.
@@ -74,7 +74,7 @@ impl Reason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
     pub site: u64,
-    pub dir: u64,
+    pub dir: Dir,
     /// How the source reads it: `true`, `false`, `== 3`, `otherwise`.
     pub label: String,
     pub span: String,
@@ -142,12 +142,12 @@ pub fn display_name(func: &str) -> String {
 }
 
 /// The directions of a site: each listed value, then `otherwise` where it can happen.
-pub fn directions(site: &Site) -> Vec<u64> {
+pub fn directions(site: &Site) -> Vec<Dir> {
     match &site.kind {
         SiteKind::Switch { values, otherwise } => {
-            let mut d: Vec<u64> = values.iter().map(|v| *v as u64).collect();
+            let mut d: Vec<Dir> = values.iter().map(|v| Dir::Value(*v)).collect();
             if *otherwise {
-                d.push(OTHERWISE);
+                d.push(Dir::Otherwise);
             }
             d
         }
@@ -155,15 +155,15 @@ pub fn directions(site: &Site) -> Vec<u64> {
     }
 }
 
-pub fn label(site: &Site, dir: u64) -> String {
+pub fn label(site: &Site, dir: Dir) -> String {
     let is_bool = ty::kind(site.ty) == ty::BOOL;
     match (is_bool, dir) {
-        (true, 0) => "false".into(),
-        (true, OTHERWISE) => "true".into(),
-        (_, OTHERWISE) => "otherwise".into(),
+        (true, Dir::Value(0)) => "false".into(),
+        (true, Dir::Otherwise) => "true".into(),
         // a large constant is more likely written in hex in the source
-        (_, v) if v > 0xFFFF => format!("== {v:#x}"),
-        (_, v) => format!("== {v}"),
+        (_, Dir::Value(v)) if v > 0xFFFF => format!("== {v:#x}"),
+        (_, Dir::Value(v)) => format!("== {v}"),
+        (_, d) => d.to_string(),
     }
 }
 
@@ -196,7 +196,7 @@ fn from_answers(o: Option<&Outcome>) -> Reason {
 /// learned. Functions are sorted by name, their open directions and checks by site order
 /// in the source.
 pub fn report(sites: &Sites, cov: &Coverage, mem: &Memory) -> Report {
-    let taken: HashSet<(u64, u64)> = cov.visited.iter().chain(mem.covered.iter()).copied().collect();
+    let taken: HashSet<(u64, Dir)> = cov.visited.iter().chain(mem.covered.iter()).copied().collect();
     let reached_sites: HashSet<u64> = taken.iter().map(|(s, _)| *s).collect();
     let mut by_func: BTreeMap<String, Vec<(u64, &Site)>> = BTreeMap::new();
     for (loc, site) in &sites.0 {
@@ -234,7 +234,7 @@ pub fn report(sites: &Sites, cov: &Coverage, mem: &Memory) -> Report {
                     }
                 }
                 SiteKind::Assert { kind } => {
-                    let dirs: BTreeSet<u64> = taken.iter().filter(|(s, _)| *s == loc).map(|(_, d)| *d).collect();
+                    let dirs: BTreeSet<Dir> = taken.iter().filter(|(s, _)| *s == loc).map(|(_, d)| *d).collect();
                     let failing = if !site_reached {
                         Some(unreached_reason)
                     } else if dirs.len() > 1 {
@@ -242,8 +242,8 @@ pub fn report(sites: &Sites, cov: &Coverage, mem: &Memory) -> Report {
                     } else if !cov.symbolic.contains(&loc) {
                         Some(Reason::NotInputDependent)
                     } else {
-                        let held = dirs.first().copied().unwrap_or(0);
-                        Some(from_answers(mem.outcomes.get(&(loc, u64::from(held == 0)))))
+                        let held = dirs.first().copied().unwrap_or(Dir::Value(0));
+                        Some(from_answers(mem.outcomes.get(&(loc, Dir::Value(u128::from(held == Dir::Value(0)))))))
                     };
                     f.checks.push(Check { site: loc, kind: check_kind(*kind), span: site.span.clone(), reached: site_reached, failing });
                 }
@@ -336,6 +336,7 @@ mod tests {
     use super::*;
 
     const BOOL: u8 = ty::code(ty::BOOL, 1);
+    const V0: Dir = Dir::Value(0);
 
     #[test]
     fn a_span_gives_its_lines() {
@@ -350,8 +351,8 @@ mod tests {
         let u32_code = ty::code(ty::UINT, 4);
         s.parse(&format!("1\tS\tf\tx\t0\t1\t{BOOL}\n2\tS\tf\tx\t4,3735928559\t1\t{u32_code}\n"));
         let (b, n) = (s.get(1).unwrap(), s.get(2).unwrap());
-        assert_eq!((label(b, 0), label(b, OTHERWISE)), ("false".to_string(), "true".to_string()));
-        assert_eq!((label(n, 4), label(n, 0xDEAD_BEEF), label(n, OTHERWISE)), ("== 4".to_string(), "== 0xdeadbeef".to_string(), "otherwise".to_string()));
+        assert_eq!((label(b, Dir::Value(0)), label(b, Dir::Otherwise)), ("false".to_string(), "true".to_string()));
+        assert_eq!((label(n, Dir::Value(4)), label(n, Dir::Value(0xDEAD_BEEF)), label(n, Dir::Otherwise)), ("== 4".to_string(), "== 0xdeadbeef".to_string(), "otherwise".to_string()));
     }
 
     fn sites() -> Sites {
@@ -369,15 +370,15 @@ mod tests {
         s
     }
 
-    fn cov(visited: &[(u64, u64)], symbolic: &[u64]) -> Coverage {
+    fn cov(visited: &[(u64, Dir)], symbolic: &[u64]) -> Coverage {
         Coverage { visited: visited.iter().copied().collect(), symbolic: symbolic.iter().copied().collect(), functions: Default::default() }
     }
 
     #[test]
     fn each_open_direction_gets_the_strongest_reason_there_is() {
-        let c = cov(&[(1, 0), (1, OTHERWISE), (2, 0), (4, 0)], &[1, 4]);
+        let c = cov(&[(1, V0), (1, Dir::Otherwise), (2, V0), (4, V0)], &[1, 4]);
         let mut m = Memory::default();
-        m.outcomes.insert((4, 1), Outcome { asked: 2, unsat: 2, ..Outcome::default() });
+        m.outcomes.insert((4, Dir::Value(1)), Outcome { asked: 2, unsat: 2, ..Outcome::default() });
         let r = report(&sites(), &c, &m);
         assert_eq!(r.functions.len(), 2);
         let f = &r.functions[0];
@@ -405,8 +406,8 @@ mod tests {
     #[test]
     fn what_the_engine_remembers_counts_as_taken() {
         let mut m = Memory::default();
-        m.covered.insert((2, OTHERWISE));
-        let r = report(&sites(), &cov(&[(2, 0)], &[2]), &m);
+        m.covered.insert((2, Dir::Otherwise));
+        let r = report(&sites(), &cov(&[(2, V0)], &[2]), &m);
         assert_eq!(r.functions[0].taken, 2);
     }
 
@@ -421,7 +422,7 @@ mod tests {
 
     #[test]
     fn the_text_lists_open_directions_up_to_a_limit() {
-        let r = report(&sites(), &cov(&[(1, 0), (2, 0)], &[1, 2]), &Memory::default());
+        let r = report(&sites(), &cov(&[(1, V0), (2, V0)], &[1, 2]), &Memory::default());
         let short = |p: &str| p.trim_start_matches("/r/").to_string();
         let text = render(&r, "demo", &short, 100);
         assert!(text.starts_with("closure of demo: 2 of 9 branch directions taken (22%) in 1 of 2 functions"), "{text}");
