@@ -124,22 +124,45 @@ library target; `--no-auto` skips all of this. The format is the nightly's:
 `cargo-kfuzz` pins `rustdoc-types` to one format version and says so if your
 nightly writes another.
 
-- **Which functions.** Public free functions, including re-exports, and
-  associated functions without `self` in the inherent impls of public,
+- **Which functions.** Public free functions, including re-exports, and the
+  associated functions and methods in the inherent impls of public,
   non-generic types. Each becomes a target `auto_<path>` (`auto_parse`,
   `auto_Counter__new`) if every parameter can be built from bytes (see Byte
   layout): numbers, `bool`, `char`, `String`, `Vec<T>`, `Box<T>`, `Option<T>`,
-  arrays and tuples of those, `&T`, `&mut T`, `&[T]`, `&str`, and your structs
-  and enums with `#[derive(kfuzz::Arbitrary)]`.
+  arrays and tuples of those, `&T`, `&mut T`, `&[T]`, `&str`, your structs and
+  enums with `#[derive(kfuzz::Arbitrary)]`, and the generic parameters below.
+- **Generic parameters.** An argument that is a type parameter, or a reference
+  to one, is built as a `String` or a `Vec<u8>` when its bounds allow it:
+  `impl AsRef<str>`, `impl AsRef<[u8]>`, `impl Into<String>`,
+  `impl Into<Vec<u8>>`, `impl Borrow<str>` or `impl Borrow<[u8]>`, also written
+  as `<I: AsRef<[u8]> + ?Sized>(input: &I)` or in a `where` clause. Further
+  bounds that both types meet (`Clone`, `Debug`, `Send`, ...) are fine, and
+  `Display` or `ToString` next to them make it a `String`. `AsRef<Path>` and
+  `AsRef<OsStr>` are left out on purpose: kfuzz does not make up file names for
+  a function that may write or delete them.
+- **Methods.** A `self`, `&self` or `&mut self` method is called on a fresh
+  value for every input: `Type::new()` when the type has a public `new()`
+  without arguments that returns `Self`, else `Type::default()` when it
+  implements `Default`. So `Parser::new().parse(input)` is fuzzed, as target
+  `auto_Parser__parse` (written `Parser::parse(&recv, a0)`, so that a trait
+  method of the same name is not called instead). Only that one state of the
+  value is explored: a method that needs something set up first wants a
+  hand-written harness. A method without parameters has nothing to vary, and
+  still gets a target, which runs that one path.
 - **Which not, and why.** `init` prints every public function it left out with
-  the reason: generic, `unsafe`, non-Rust ABI, takes `self`, a type from another crate, a type without `Arbitrary`, an array
-  that is too long, and so on. Functions that have a hand-written
-  `#[kfuzz::harness]` are left to it.
-- **How the target is written.** It never spells a type: `let a0 = input.any();`
-  and the call to the function decides what `a0` is. Arguments are decoded in
-  parameter order, so the byte layout of a function is the layout of its
-  signature. The return value is dropped. An `async fn`, or a function that
-  returns an `impl Future`, is awaited on kfuzz's runtime (see Async code).
+  the reason: a generic parameter it cannot choose a type for, a method on a
+  type it cannot build, `unsafe`, non-Rust ABI, a type from another crate, a
+  type without `Arbitrary`, a `&'static` reference, an array that is too long,
+  and so on. Functions that have a hand-written `#[kfuzz::harness]` are left to
+  it. The functions of an `impl` over type parameters (`impl<T> Wrapper<T>`) are
+  not listed at all.
+- **How the target is written.** It spells a type only where the call does not
+  fix it, for a generic parameter: `let a0: Vec<u8> = input.any();`. Otherwise
+  it is `let a0 = input.any();` and the call to the function decides what `a0`
+  is. Arguments are decoded in parameter order, so the byte layout of a function
+  is the layout of its signature; the value a method is called on takes no
+  bytes. The return value is dropped. An `async fn`, or a function that returns
+  an `impl Future`, is awaited on kfuzz's runtime (see Async code).
 - **The oracle is the panic**: arithmetic overflow, out-of-bounds indexing,
   `unwrap`, `assert!`, and `ensures` clauses of contracts. Contract
   preconditions are filtered like in a hand-written harness, through the
@@ -642,11 +665,13 @@ Verified on macOS (arm64) with cargo-fuzz 0.13.2 and nightly
   every field type must itself implement `Arbitrary` (type parameters get that
   bound). `HashMap`, `BTreeMap`, `Rc`, `Arc`, `PathBuf` and friends have no
   implementation yet.
-- **Auto-harnesses** cover free functions and `self`-less associated functions
-  of inherent impls. Not yet: methods (`&self`, `&mut self`), trait
-  implementations, generic functions, `Self` as a parameter type, a function
-  that returns a boxed or pinned future (only `async fn` and `-> impl Future`
-  are awaited). They need a
+- **Auto-harnesses** cover free functions, and the associated functions and
+  methods of inherent impls. Not yet: methods of a type with neither a `new()`
+  without arguments nor `Default`, other receivers (`self: Box<Self>`,
+  `Pin<&mut Self>`), trait implementations, other generics (`impl Read`,
+  `impl IntoIterator`, const parameters, generic types), `Self` as a parameter
+  type, a function that returns a boxed or pinned future (only `async fn` and
+  `-> impl Future` are awaited). They need a
   nightly rustdoc: the JSON format changes with the nightly, so `cargo-kfuzz`
   accepts exactly one (`rustdoc-types` 0.61, format 61).
 - **Hand-written discovery** is a text scan of file modules under `src/`.
