@@ -11,8 +11,10 @@
 //!    runs), and the auto-harnesses of the changed functions, are explored as `explore`
 //!    does, for `--time` seconds each (default 60), on a copy of their corpus. A crash is
 //!    a finding.
-//! 4. **Report.** Every branch direction of a changed function that no run took, with its
-//!    reason. A warning, unless `--strict`, which makes each one a finding.
+//! 4. **Report.** Every branch direction at the changed lines of a changed function (the
+//!    decision's span within 2 lines of a changed line) that no run took, with its
+//!    reason, and every changed function no run called. Warnings, unless `--strict`,
+//!    which makes each one a finding.
 //!
 //! Exit status: 0 nothing found, 2 a finding, 1 an error. Under GitHub Actions
 //! (`GITHUB_ACTIONS=true`) findings and warnings are also printed as annotations.
@@ -167,7 +169,10 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
 
     // 4. what of the changed functions no run took
     let changed_names: HashSet<&str> = changed.iter().map(|id| ctx.functions[id].name.as_str()).collect();
-    let sites = Sites(ctx.mine.0.iter().filter(|(_, s)| changed_names.contains(s.func.as_str())).map(|(k, s)| (*k, s.clone())).collect());
+    // of a changed function, the decisions at the changed lines: a change in a long
+    // function is not a reason to list every branch the function has
+    let path_of = |f: &str| source_path(&ctx.root, f);
+    let sites = Sites(ctx.mine.0.iter().filter(|(_, s)| changed_names.contains(s.func.as_str()) && near_a_change(&s.span, &path_of, &changed_lines)).map(|(k, s)| (*k, s.clone())).collect());
     let report = closure::report(&sites, &cov, &mem);
     let mut open = 0;
     for f in &report.functions {
@@ -191,7 +196,7 @@ pub fn ci(o: &Opts) -> Result<i32, String> {
     }
     if !changed.is_empty() {
         println!();
-        print!("{}", closure::render(&report, &ctx.krate, &|p| explore::shorten(&ctx.root, p), 40).replace("closure of", "changed functions of"));
+        print!("{}", closure::render(&report, &ctx.krate, &|p| explore::shorten(&ctx.root, p), 40).replace("closure of", "changed code of"));
         for n in &unreached_fns {
             println!("  {n}: changed, and no run called it");
         }
@@ -293,6 +298,17 @@ pub fn parse_diff(diff: &str) -> BTreeMap<String, BTreeSet<u32>> {
 /// The changed lines by file, keyed by the file's canonical path.
 fn changed_lines(top: &Path, diff: &BTreeMap<String, BTreeSet<u32>>) -> HashMap<PathBuf, BTreeSet<u32>> {
     diff.iter().filter_map(|(f, l)| top.join(f).canonicalize().ok().map(|p| (p, l.clone()))).collect()
+}
+
+/// How many lines around a changed line still count as changed code: the decision that
+/// guards a changed block is a line or two above it.
+const CONTEXT: u32 = 2;
+
+/// Whether a decision's source span is on or within [`CONTEXT`] lines of a changed line.
+fn near_a_change(span: &str, path_of: &dyn Fn(&str) -> Option<PathBuf>, changed: &HashMap<PathBuf, BTreeSet<u32>>) -> bool {
+    let Some((file, first, last)) = closure::span_lines(span) else { return false };
+    let Some(lines) = path_of(file).and_then(|p| changed.get(&p)) else { return false };
+    lines.range(first.saturating_sub(CONTEXT)..=last.saturating_add(CONTEXT)).next().is_some()
 }
 
 /// A source path as the inventory has it (absolute for the crate under test, which is a
@@ -514,6 +530,19 @@ mod tests {
         assert_eq!(changed_functions(&fns, &path_of, &at(&[12, 16])), [1, 2, 4].into_iter().collect(), "the function itself too (and one with the same span)");
         assert_eq!(changed_functions(&fns, &path_of, &at(&[35])), BTreeSet::new(), "between functions");
         assert_eq!(changed_functions(&fns, &path_of, &at(&[50])), [3].into_iter().collect());
+    }
+
+    #[test]
+    fn only_decisions_at_the_changed_lines_are_changed_code() {
+        let path_of = |s: &str| Some(PathBuf::from(s));
+        let changed: HashMap<PathBuf, BTreeSet<u32>> = [(PathBuf::from("/r/src/lib.rs"), [100, 101, 300].into_iter().collect())].into_iter().collect();
+        let near = |span: &str| near_a_change(span, &path_of, &changed);
+        assert!(near("/r/src/lib.rs:101:8: 101:30"), "on a changed line");
+        assert!(near("/r/src/lib.rs:98:8: 98:20"), "the `if` just above a changed block");
+        assert!(near("/r/src/lib.rs:297:5: 303:6"), "a span that reaches a changed line");
+        assert!(!near("/r/src/lib.rs:50:8: 50:20"), "elsewhere in the function");
+        assert!(!near("/r/src/other.rs:101:8: 101:20"), "another file");
+        assert!(!near("nonsense"));
     }
 
     #[test]

@@ -264,6 +264,13 @@ pub fn span_start(span: &str) -> &str {
     span.split(": ").next().unwrap_or(span)
 }
 
+/// `path:line:col: line:col` → (`path`, first line, last line).
+pub fn span_lines(span: &str) -> Option<(&str, u32, u32)> {
+    let (_, first, _) = span_key(span);
+    let last = span.split_once(": ").and_then(|(_, end)| end.split(':').next()).and_then(|l| l.parse().ok()).unwrap_or(first);
+    (first > 0).then_some((span_file(span), first, last.max(first)))
+}
+
 /// Sorts spans by file, then line and column as numbers.
 fn span_key(span: &str) -> (String, u32, u32) {
     let start = span_start(span);
@@ -329,6 +336,13 @@ mod tests {
     use super::*;
 
     const BOOL: u8 = ty::code(ty::BOOL, 1);
+
+    #[test]
+    fn a_span_gives_its_lines() {
+        assert_eq!(span_lines("src/a.rs:12:5: 15:6"), Some(("src/a.rs", 12, 15)));
+        assert_eq!(span_lines("src/a.rs:12:5"), Some(("src/a.rs", 12, 12)));
+        assert_eq!(span_lines("nonsense"), None);
+    }
 
     #[test]
     fn a_direction_reads_as_the_source_would() {

@@ -323,7 +323,8 @@ fn init(o: &Opts) -> Result<(), String> {
         println!("  skip   {}: {}", s.path, s.reason);
     }
     let tokio = hand.iter().any(|h| h.is_async) || targets.iter().any(|t| t.is_async);
-    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&manifest), &util::kfuzz_libafl_dep_line(&manifest), &util::kfuzz_sym_dep_line(&manifest), &names, tokio);
+    let deps_from = util::manifest_with_kfuzz(&manifest, util::kfuzz_checkout().as_deref());
+    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&deps_from), &util::kfuzz_libafl_dep_line(&deps_from), &util::kfuzz_sym_dep_line(&deps_from), &names, tokio);
     fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
     println!(
         "wrote {} fuzz target(s) to {}: {} hand-written, {} auto ({} public function(s) skipped)",
