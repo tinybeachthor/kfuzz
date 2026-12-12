@@ -122,3 +122,41 @@ fn explore_reaches_a_fixpoint_and_explains_every_branch_it_did_not_take() {
     assert!(t2.contains("closure of explore_fixture:"), "{t2}");
     assert!(t2.contains("src/lib.rs:10:8 == 4: unsat on"), "{t2}");
 }
+
+/// The bug is in a dependency, behind a condition only the solver gets past. Without
+/// `instrument` the dependency is a black box: no coverage, no constraint. Neither crate
+/// names kfuzz, so nothing but the driver tells rustc where its runtime is.
+#[test]
+fn a_dependency_named_in_kfuzz_toml_is_explored_like_the_crate() {
+    if !can_run() {
+        return;
+    }
+    let root = workspace().join("target").join("explore-deps-fixture");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("core/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"deps-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndeps-core = { path = \"core\" }\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn entry(a: u32) -> u32 {\n    deps_core::check(a)\n}\n").unwrap();
+    fs::write(root.join("core/Cargo.toml"), "[package]\nname = \"deps-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        root.join("core/src/lib.rs"),
+        "pub fn check(a: u32) -> u32 {\n    if a.wrapping_mul(0x9E37_79B1) == 0x1234_5678 {\n        panic!(\"found in the dependency\");\n    }\n    a / 2\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("kfuzz.toml"), "instrument = [\"deps-core\"]\n").unwrap();
+    let _ = fs::remove_dir_all(root.join("fuzz/corpus"));
+    let _ = fs::remove_dir_all(root.join(".kfuzz/explore"));
+
+    let init = kfuzz(&root, &["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let out = kfuzz(&root, &["explore", "--time", "120"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{t}");
+    assert!(t.contains("found in the dependency"), "{t}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(root.join(".kfuzz/explore/report.json")).unwrap()).unwrap();
+    let names: Vec<&str> = report["by_function"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert!(names.contains(&"check"), "the dependency's function is in the closure report: {names:?}");
+}

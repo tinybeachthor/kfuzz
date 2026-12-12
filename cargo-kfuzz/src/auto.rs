@@ -76,6 +76,7 @@ pub struct Found {
 /// skip = ["internal::dangerous"]       # never fuzz these
 /// expect_panic = ["parse::strict"]     # a panic is not a failure
 /// expect_hang = ["serve"]              # an async fn that is not meant to complete
+/// instrument = ["my-core"]             # dependencies to explore along with the crate
 /// deny = ["dyn-call", "ffi"]           # blind spots that fail `lint` and `ci`
 /// allow = ["ffi::wrapper"]             # functions `deny` does not apply to
 /// ```
@@ -84,6 +85,8 @@ pub struct Config {
     pub skip: Vec<String>,
     pub expect_panic: Vec<String>,
     pub expect_hang: Vec<String>,
+    /// Packages that get coverage and concolic instrumentation like the crate under test.
+    pub instrument: Vec<String>,
     pub deny: Vec<Category>,
     pub allow: Vec<String>,
 }
@@ -113,9 +116,10 @@ impl Config {
                 "skip" => cfg.skip = list()?,
                 "expect_panic" => cfg.expect_panic = list()?,
                 "expect_hang" => cfg.expect_hang = list()?,
+                "instrument" => cfg.instrument = list()?,
                 "deny" => cfg.deny = list()?.iter().map(|c| deniable(c)).collect::<Result<_, _>>()?,
                 "allow" => cfg.allow = list()?,
-                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip`, `expect_panic`, `expect_hang`, `deny` or `allow`)")),
+                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip`, `expect_panic`, `expect_hang`, `instrument`, `deny` or `allow`)")),
             }
         }
         Ok(cfg)
@@ -597,8 +601,8 @@ mod tests {
 
     #[test]
     fn the_config_takes_its_lists_and_rejects_everything_else() {
-        let c = Config::parse("skip = [\"a::b\"]\nexpect_panic = [\"c\", \"D::e\"]\nexpect_hang = [\"serve\"]\n").unwrap();
-        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()], expect_hang: vec!["serve".into()], ..Config::default() });
+        let c = Config::parse("skip = [\"a::b\"]\nexpect_panic = [\"c\", \"D::e\"]\nexpect_hang = [\"serve\"]\ninstrument = [\"my-core\"]\n").unwrap();
+        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()], expect_hang: vec!["serve".into()], instrument: vec!["my-core".into()], ..Config::default() });
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::parse("skp = []").unwrap_err().contains("unknown key `skp`"));
         assert!(Config::parse("skip = \"a\"").unwrap_err().contains("must be a list of strings"));

@@ -154,8 +154,18 @@ pub fn setup(o: &Opts, cmd: &str) -> Result<(Vec<FuzzJob>, Ctx), String> {
     // the `#[kfuzz::harness]` functions are test glue, not the crate's code
     let glue = lint::glue(&o.root)?;
     let mut mine = Sites::load_crate(&inv, &krate);
-    mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
     let mut functions = sites::functions(&inv, &krate);
+    // the dependencies `kfuzz.toml` asks for are part of what is explored and reported
+    for extra in &config.instrument {
+        let name = extra.replace('-', "_");
+        let sites = Sites::load_crate(&inv, &name);
+        if sites.0.is_empty() {
+            eprintln!("warning: `{extra}` (`instrument` in kfuzz.toml) has no instrumented branches: is it a dependency, under that package name?");
+        }
+        mine.0.extend(sites.0);
+        functions.extend(sites::functions(&inv, &name));
+    }
+    mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
     functions.retain(|_, f| !glue.contains(&closure::display_name(&f.name)));
     let blind = lint::collect(&inv, &krate, &glue);
     let ctx = Ctx { all: Sites::load(&inv), mine, functions, blind, config, root, krate };
