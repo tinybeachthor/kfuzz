@@ -21,10 +21,12 @@ use kfuzz_concolic::closure::{self, Reason, Report};
 use kfuzz_concolic::coverage::{self, Coverage};
 use kfuzz_concolic::memory::Memory;
 use kfuzz_concolic::replay::replay;
-use kfuzz_concolic::sites::{self, Function, Sites};
+use kfuzz_concolic::sites::{self, BlindSpot, Function, Sites};
 use serde_json::{json, Value};
 
-use crate::{absolute, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, discover, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, snapshot, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
+use crate::auto::Config;
+use crate::lint;
+use crate::{absolute, build_concolic, build_libafl, concolic_bin, corpus_dir, crate_name, fuzzout, inventory_dir, libafl_bin, proc, run_jobs, selected, snapshot, state_dir, Engine, FuzzJob, Opts, EXIT_CRASHES, EXIT_FAILED};
 
 /// How long one traced run of a corpus entry may take.
 const TRACE_LIMIT: Duration = Duration::from_secs(10);
@@ -85,6 +87,10 @@ pub struct Ctx {
     pub mine: Sites,
     /// The crate under test's functions (harness glue left out), by inventory id.
     pub functions: HashMap<u64, Function>,
+    /// Where the analysis of the crate under test loses track.
+    pub blind: Vec<BlindSpot>,
+    /// `kfuzz.toml`.
+    pub config: Config,
 }
 
 /// Where one harness is explored, and how.
@@ -137,6 +143,8 @@ pub fn setup(o: &Opts, cmd: &str) -> Result<(Vec<FuzzJob>, Ctx), String> {
     if Command::new(&z3).arg("-version").output().map(|out| !out.status.success()).unwrap_or(true) {
         return Err(format!("{cmd} asks Z3 for inputs, and `{z3} -version` does not run: install z3 (`brew install z3`, `apt install z3`) or point KFUZZ_Z3 at it"));
     }
+    // a mistake in kfuzz.toml is told before the builds, not after them
+    let config = Config::load(&o.root)?;
     let jobs: Vec<FuzzJob> = selected(o)?.into_iter().map(|name| FuzzJob { name }).collect();
     build_libafl(o, &jobs)?;
     build_concolic(o, &jobs)?;
@@ -144,12 +152,13 @@ pub fn setup(o: &Opts, cmd: &str) -> Result<(Vec<FuzzJob>, Ctx), String> {
     let krate = crate_name(o);
     let inv = inventory_dir(&root);
     // the `#[kfuzz::harness]` functions are test glue, not the crate's code
-    let glue: HashSet<String> = discover::find(&o.root)?.iter().map(|h| h.qualified()).collect();
+    let glue = lint::glue(&o.root)?;
     let mut mine = Sites::load_crate(&inv, &krate);
     mine.0.retain(|_, s| !glue.contains(&closure::display_name(&s.func)));
     let mut functions = sites::functions(&inv, &krate);
     functions.retain(|_, f| !glue.contains(&closure::display_name(&f.name)));
-    let ctx = Ctx { all: Sites::load(&inv), mine, functions, root, krate };
+    let blind = lint::collect(&inv, &krate, &glue);
+    let ctx = Ctx { all: Sites::load(&inv), mine, functions, blind, config, root, krate };
     if ctx.mine.0.is_empty() {
         eprintln!("warning: the inventory has no branches of `{}`: the closure report will be empty", ctx.krate);
     }
@@ -201,11 +210,16 @@ pub fn explore(o: &Opts) -> Result<i32, String> {
     let path = out_dir.join("report.json");
     let mut doc = report_json(&report, &ctx);
     doc["harnesses"] = Value::Array(harnesses);
+    let spots: Vec<&BlindSpot> = ctx.blind.iter().collect();
+    doc["blind_spots"] = lint::to_json(&spots, &ctx.config, &ctx.krate, &ctx.root);
     write_json(&path, &doc)?;
 
     println!();
     println!("explored {} harness(es): {fixpoint} at a fixpoint, {budget} out of time, {} crashed, {} could not run", jobs.len(), crashed.len(), failed.len());
     print!("{}", closure::render(&report, &ctx.krate, &|p| shorten(&ctx.root, p), SHOWN));
+    if !spots.is_empty() {
+        println!("blind spots: {} (`cargo kfuzz lint` lists them)", lint::counts(&spots));
+    }
     println!("report: {} (one per harness next to it)", path.display());
     if !crashed.is_empty() {
         println!("crashes in: {}  (inputs under fuzz/artifacts/<harness>/)", crashed.join(", "));

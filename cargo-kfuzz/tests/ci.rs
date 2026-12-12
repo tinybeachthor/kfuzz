@@ -1,7 +1,9 @@
 //! `cargo kfuzz ci` for real, on a fixture git repository: a base commit with its corpus
 //! and snapshots recorded by `explore --record`, then three pull requests made from it:
 //! a refactor (passes), a behaviour change (fails, names the input; `--accept` takes it),
-//! and a new branch that no input reaches (a warning; a finding with `--strict`). Needs a
+//! a new branch that no input reaches (a warning; a finding with `--strict`), and a new
+//! `HashMap` (a finding once `kfuzz.toml` denies nondeterminism; `lint` says the same).
+//! Needs a
 //! nightly with `rustc-dev`, `z3` and `git`, and skips itself without them. The fixture
 //! lives under the workspace's `target/`, so later runs reuse its builds.
 
@@ -99,6 +101,27 @@ pub fn scale(x: u8) -> u16 {
 }
 "#;
 
+/// `scale` gives the same results, through a `HashMap` (line 15).
+const BLIND: &str = r#"pub fn classify(a: u16, b: u16) -> u32 {
+    let mut score = 0u32;
+    if a.wrapping_mul(7) == 0x1234 {
+        score += 1;
+        if b > a {
+            score += 2;
+        }
+    }
+    if b & 0xff == 0x41 {
+        score += 10;
+    }
+    score
+}
+
+pub fn scale(x: u8) -> u16 { let mut m = std::collections::HashMap::new();
+    m.insert(x, 3u16);
+    u16::from(x) * m[&x]
+}
+"#;
+
 fn workspace() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
@@ -132,6 +155,7 @@ fn fixture() -> PathBuf {
     for d in [".git", "fuzz/corpus", "fuzz/snapshots", "fuzz/artifacts", ".kfuzz", ".github"] {
         let _ = fs::remove_dir_all(root.join(d));
     }
+    let _ = fs::remove_file(root.join("kfuzz.toml"));
     fs::create_dir_all(root.join("src")).unwrap();
     let manifest = format!(
         "[package]\nname = \"ci-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nkfuzz = {{ path = \"{}\" }}\n\n[workspace]\n",
@@ -219,4 +243,30 @@ fn ci_passes_a_refactor_fails_a_behaviour_change_and_reports_an_unreached_branch
     let ts = text(&strict);
     assert_eq!(strict.status.code(), Some(2), "{ts}");
     assert!(ts.contains("ci: FAIL"), "{ts}");
+
+    // 4. a blind spot in a changed function: listed, and a finding once it is denied
+    pull_request(&root, "blind", BLIND);
+    let out = kfuzz(&root, &["ci", "--base", "base", "--time", "30"], true);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "not denied: {t}");
+    assert!(t.contains("::warning file=src/lib.rs,line=15,") && t.contains("title=kfuzz%3A nondeterministic::scale"), "{t}");
+    fs::write(root.join("kfuzz.toml"), "deny = [\"nondeterministic\"]\n").unwrap();
+    let out = kfuzz(&root, &["ci", "--base", "base", "--time", "30"], true);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{t}");
+    assert!(t.contains("::error file=src/lib.rs,line=15,") && t.contains("title=kfuzz%3A denied nondeterministic::scale"), "{t}");
+    assert!(t.contains("1 denied blind spot(s)"), "{t}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(root.join(".kfuzz/ci/report.json")).unwrap()).unwrap();
+    assert!(report["blind_spots"].as_array().unwrap().iter().any(|s| s["category"] == "nondeterministic" && s["denied"] == true && s["function"] == "scale"), "{t}");
+    let lint = kfuzz(&root, &["lint"], false);
+    let t = text(&lint);
+    assert_eq!(lint.status.code(), Some(2), "{t}");
+    assert!(t.contains("denied src/lib.rs:15:") && t.contains("nondeterministic in scale"), "{t}");
+    fs::write(root.join("kfuzz.toml"), "deny = [\"nondeterministic\"]\nallow = [\"scale\"]\n").unwrap();
+    let lint = kfuzz(&root, &["lint"], false);
+    assert_eq!(lint.status.code(), Some(0), "{}", text(&lint));
+    fs::write(root.join("kfuzz.toml"), "deny = [\"hashmap\"]\n").unwrap();
+    let lint = kfuzz(&root, &["lint"], false);
+    assert!(lint.status.code() == Some(1) && text(&lint).contains("no category `hashmap`"), "{}", text(&lint));
+    fs::remove_file(root.join("kfuzz.toml")).unwrap();
 }

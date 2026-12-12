@@ -1,5 +1,6 @@
 //! End to end: a real program, compiled by `kfuzz-rustc`, run on an input to leave a trace,
 //! replayed and solved, and the solved inputs run again, until the hidden panic is reached.
+//! The inventory the build leaves (call graph, blind spots) is checked too.
 //!
 //! Needs a nightly toolchain with the `rustc-dev` component (it builds `kfuzz-mir`) and
 //! `z3`; without them the test says so and passes.
@@ -221,4 +222,76 @@ fn the_inventory_has_the_call_graph() {
     // to the coroutine's body
     let d = graph.distances(&[one("widen::{closure#0}")].into());
     assert_eq!((d.get(&one("widen")), d.get(&one("coroutine")), d.get(&one("run"))), (Some(&1), Some(&1), Some(&2)));
+}
+
+/// Each kind of blind spot, in the function that has it and on its line.
+#[test]
+fn the_inventory_has_each_blind_spot_where_it_is() {
+    if !have_rustc_dev() {
+        eprintln!("needs a nightly with rustc-dev: skipping");
+        return;
+    }
+    use kfuzz_concolic::sites::{blind_spots, functions, span_lines, Category as C};
+    let b = built();
+    let source = include_str!("fixture/src/lib.rs");
+    let line = |text: &str| -> u32 {
+        let found: Vec<usize> = source.lines().enumerate().filter(|(_, l)| l.contains(text)).map(|(i, _)| i + 1).collect();
+        assert_eq!(found.len(), 1, "{text}: on lines {found:?} of the fixture");
+        found[0] as u32
+    };
+    let spots = blind_spots(&b.inventory, "concolic_fixture");
+    let cases = [
+        ("dynamic", C::DynCall, "s.area()"),
+        ("through_pointer", C::FnPtr, "f(x)\n"),
+        ("hashed", C::Nondeterministic, "HashMap::new()"),
+        ("hashed", C::OpaqueCall, "m.insert(k, k)"),
+        ("timed", C::Nondeterministic, "Instant::now()"),
+        ("spawned", C::Nondeterministic, "thread::spawn"),
+        ("caught", C::CatchUnwind, "catch_unwind"),
+        ("root", C::FloatMath, "x.sqrt()"),
+        ("product", C::Float, "x * y"),
+        ("union", C::Union, "Bits { int: a }"),
+        ("address", C::PointerCast, "x as *const u32"),
+        ("foreign", C::Ffi, "abs(x) }"),
+        ("assembly", C::InlineAsm, "asm!(\"nop\")"),
+        ("variant", C::EnumDiscriminant, "match x {"),
+        ("length", C::SliceLength, "s.len() == 3"),
+        ("repeated", C::ArrayRepeat, "[x; 4]\n"),
+        ("text", C::OpaqueCall, "x.to_string()"),
+    ];
+    let mut missing = Vec::new();
+    for (func, category, text) in cases {
+        // a trailing newline: the text is the whole end of its line
+        let at = match text.strip_suffix('\n') {
+            Some(end) => source.lines().position(|l| l.trim() == end).expect("the line is in the fixture") as u32 + 1,
+            None => line(text),
+        };
+        let found = spots.iter().any(|s| s.func == format!("blind::{func}") && s.category == category && span_lines(&s.span).is_some_and(|(_, l)| l.0 == at));
+        if !found {
+            missing.push((func, category.code(), at));
+        }
+    }
+    assert!(missing.is_empty(), "not recorded: {missing:?}\nrecorded: {spots:#?}");
+    let clean: Vec<_> = spots.iter().filter(|s| s.func == "blind::clean").collect();
+    assert!(clean.is_empty(), "arithmetic, a loop and an assert lose nothing: {clean:?}");
+    // neither does a panic message count, in the functions the search solves
+    for s in &spots {
+        if ["affine", "calls", "array", "signed", "extremes", "tagged", "rolling"].contains(&s.func.as_str()) {
+            panic!("{s:?}");
+        }
+    }
+    // `std`'s allocator and function pointers, inlined, are not the crate's
+    for (category, only) in [(C::Ffi, &["blind::foreign"][..]), (C::FnPtr, &["blind::through_pointer", "blind::mapped"])] {
+        let mut funcs: Vec<&str> = spots.iter().filter(|s| s.category == category).map(|s| s.func.as_str()).collect();
+        funcs.sort();
+        funcs.dedup();
+        let mut want = only.to_vec();
+        want.sort();
+        assert_eq!(funcs, want, "{}", category.code());
+    }
+    // recursion is the call graph's to say: through another function, and direct
+    let recursive = kfuzz_concolic::callgraph::CallGraph::load(&b.inventory).recursive();
+    let mut names: Vec<String> = functions(&b.inventory, "concolic_fixture").into_iter().filter(|(id, _)| recursive.contains(id)).map(|(_, f)| f.name).collect();
+    names.sort();
+    assert_eq!(names, ["blind::depth", "blind::even", "blind::odd"]);
 }

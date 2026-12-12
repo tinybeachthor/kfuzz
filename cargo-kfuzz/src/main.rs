@@ -6,6 +6,7 @@
 //!   cargo kfuzz fuzz                      fuzz every target
 //!   cargo kfuzz explore                   fuzz + gradient + concolic rounds until nothing new,
 //!                                         then the closure report
+//!   cargo kfuzz lint                      where the analysis loses track, against kfuzz.toml's deny
 
 mod auto;
 mod discover;
@@ -14,6 +15,7 @@ mod explore;
 mod snapshot;
 mod fuzzout;
 mod gen;
+mod lint;
 mod proc;
 mod util;
 
@@ -25,7 +27,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: cargo kfuzz <init|fuzz|explore|ci> [options]
+usage: cargo kfuzz <init|fuzz|explore|ci|lint> [options]
 
   init      generate fuzz/: a target per #[kfuzz::harness], and auto-harnesses
   fuzz      fuzz every target for --time seconds
@@ -38,6 +40,9 @@ usage: cargo kfuzz <init|fuzz|explore|ci> [options]
             snapshots (fuzz/snapshots/), explore the harnesses that reach the
             functions changed since --base, and list their branches no run took
             (.kfuzz/ci/report.json). Needs what explore needs.
+  lint      list where the analysis of the crate loses track (dyn calls, opaque std
+            calls, nondeterminism, ...); builds what --concolic builds, runs nothing.
+            Exit 2 if one is in the `deny` of kfuzz.toml (.kfuzz/lint/report.json).
 
 options:
   --root DIR            crate root (default: .)
@@ -179,6 +184,7 @@ fn main() {
             "fuzz" => fuzz(&o),
             "explore" => explore::explore(&o),
             "ci" => ci::ci(&o),
+            "lint" => lint::lint(&o),
             "triage" | "assist" => Err(format!("`{cmd}` was part of the Kani pipeline, which has been removed; `cargo kfuzz fuzz` runs everything now")),
             "help" | "-h" | "--help" => {
                 println!("{USAGE}");
