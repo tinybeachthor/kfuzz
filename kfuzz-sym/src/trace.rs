@@ -106,6 +106,17 @@ impl Opd {
     }
 }
 
+/// An enum variant encoded in a niche: in values that a field of the `untagged` variant
+/// cannot hold. A tag of `start + k`, for `k <= span`, is variant `first + k`; any other
+/// tag is variant `untagged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Niche {
+    pub start: u128,
+    pub first: u32,
+    pub span: u32,
+    pub untagged: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// `len` bytes at `addr` now hold input bytes `offset..offset + len`.
@@ -114,6 +125,9 @@ pub enum Event {
     Bin { op: u8, ta: u8, tb: u8, a: Opd, b: Opd, d: u64, flag: u64 },
     Un { op: u8, ta: u8, a: Opd, d: u64 },
     Cast { kind: u8, ta: u8, td: u8, a: Opd, d: u64 },
+    /// `*d` is the discriminant (of type `td`) of an enum whose variant is encoded in the
+    /// integer `tag` (of type `ta`): the discriminant itself, or a [`Niche`].
+    Discr { ta: u8, td: u8, tag: Opd, d: u64, niche: Option<Niche> },
     /// `len` bytes at `dst` are now a copy of those at `src`.
     Copy { src: u64, dst: u64, len: u32 },
     /// `len` bytes at `dst` were written with something that is not symbolic.
@@ -204,6 +218,17 @@ impl Event {
                 opd(w, a);
                 u64s(w, *d);
             }
+            Event::Discr { ta, td, tag, d, niche } => {
+                w.extend_from_slice(&[15, *ta, *td, u8::from(niche.is_some())]);
+                opd(w, tag);
+                u64s(w, *d);
+                if let Some(n) = niche {
+                    w.extend_from_slice(&n.start.to_le_bytes());
+                    u32s(w, n.first);
+                    u32s(w, n.span);
+                    u32s(w, n.untagged);
+                }
+            }
             Event::Copy { src, dst, len } => {
                 w.push(4);
                 u64s(w, *src);
@@ -279,6 +304,9 @@ impl Reader<'_> {
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
+    fn u128(&mut self) -> Result<u128, String> {
+        Ok(u128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
     fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -331,6 +359,12 @@ impl Reader<'_> {
             12 => Event::Param { addr: self.u64()?, len: self.u32()? },
             13 => Event::FnExit { addr: self.u64()?, len: self.u32()? },
             14 => Event::CallMut { addr: self.u64()?, len: self.u32()? },
+            15 => {
+                let (ta, td, has_niche) = (self.u8()?, self.u8()?, self.u8()? != 0);
+                let (tag, d) = (self.opd()?, self.u64()?);
+                let niche = if has_niche { Some(Niche { start: self.u128()?, first: self.u32()?, span: self.u32()?, untagged: self.u32()? }) } else { None };
+                Event::Discr { ta, td, tag, d, niche }
+            }
             t => return Err(format!("unknown event tag {t}")),
         })
     }
@@ -358,6 +392,8 @@ mod tests {
             Event::Bin { op: op::ADD, ta: ty::code(ty::UINT, 4), tb: ty::code(ty::UINT, 4), a: Opd::at(0x20, 7, 4), b: Opd::konst(0xFFFF_FFFF, 4), d: 0x30, flag: 0x38 },
             Event::Un { op: un::NEG, ta: ty::code(ty::SINT, 8), a: Opd::at(8, u128::from(u64::MAX), 8), d: 16 },
             Event::Cast { kind: cast::INT_TO_FLOAT, ta: ty::code(ty::UINT, 2), td: ty::code(ty::FLOAT, 8), a: Opd::at(1, 513, 2), d: 2 },
+            Event::Discr { ta: ty::code(ty::UINT, 4), td: ty::code(ty::SINT, 8), tag: Opd::at(3, 7, 4), d: 4, niche: None },
+            Event::Discr { ta: ty::code(ty::UINT, 16), td: ty::code(ty::SINT, 8), tag: Opd::at(3, 0, 16), d: 4, niche: Some(Niche { start: u128::MAX, first: 1, span: 2, untagged: 0 }) },
             Event::Copy { src: 1, dst: 2, len: 12 },
             Event::Clobber { dst: 5, len: 1 },
             Event::Branch { loc: u64::MAX, ta: ty::code(ty::BOOL, 1), a: Opd::at(9, 1, 1) },

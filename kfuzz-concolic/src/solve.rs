@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::expr::Id;
-use crate::replay::{Analysis, What};
+use crate::replay::{Analysis, Dir, What};
 use crate::smt::{self, Printer};
 use crate::z3::{Verdict, Z3};
 
@@ -31,8 +31,8 @@ pub struct Query {
 
 /// The questions worth asking of this trace, deepest decision first. `covered(site,
 /// direction)`: that direction is known to have been taken already.
-pub fn plan(an: &Analysis, covered: &dyn Fn(u64, u64) -> bool, max: usize) -> Vec<Query> {
-    let mut per_site: HashMap<(u64, u64), usize> = HashMap::new();
+pub fn plan(an: &Analysis, covered: &dyn Fn(u64, Dir) -> bool, max: usize) -> Vec<Query> {
+    let mut per_site: HashMap<(u64, Dir), usize> = HashMap::new();
     let mut out = Vec::new();
     for k in (0..an.constraints.len()).rev() {
         for (a, alt) in an.constraints[k].alts.iter().enumerate() {
@@ -57,7 +57,7 @@ pub fn plan(an: &Analysis, covered: &dyn Fn(u64, u64) -> bool, max: usize) -> Ve
 pub struct Flip {
     pub query: Query,
     pub loc: u64,
-    pub dir: u64,
+    pub dir: Dir,
     pub what: What,
     /// An input that satisfies the other direction's condition, if one was found.
     pub input: Option<Vec<u8>>,
@@ -171,7 +171,7 @@ impl<'a> Solver<'a> {
 mod tests {
     use super::*;
     use crate::expr::{Arena, BinOp, CmpOp, UnOp};
-    use crate::replay::{replay, Constraint, ReplayStats, OTHERWISE};
+    use crate::replay::{replay, Constraint, Dir, ReplayStats};
     use crate::sites::Sites;
     use kfuzz_sym::trace::{op, ty, Event, Opd, Trace};
 
@@ -328,7 +328,7 @@ mod tests {
         let lt = arena.cmp(CmpOp::Ult, x, c5);
         let ge = arena.un(UnOp::Not, lt);
         let _ = BinOp::Add;
-        let mk = |loc: u64| Constraint { loc, what: What::Branch, cond: lt, taken: 1, alts: vec![crate::replay::Alt { dir: 0, cond: ge }] };
+        let mk = |loc: u64| Constraint { loc, what: What::Branch, cond: lt, taken: Dir::Value(1), alts: vec![crate::replay::Alt { dir: Dir::Value(0), cond: ge }] };
         let an = Analysis {
             arena,
             constraints: vec![mk(1), mk(1), mk(1), mk(2)],
@@ -340,9 +340,8 @@ mod tests {
         let all = plan(&an, &|_, _| false, 100);
         // deepest first; site 1 is asked at most PER_SITE times
         assert_eq!(all, [Query { k: 3, alt: 0 }, Query { k: 2, alt: 0 }, Query { k: 1, alt: 0 }]);
-        let skip1 = plan(&an, &|loc, dir| loc == 1 && dir == 0, 100);
+        let skip1 = plan(&an, &|loc, dir| loc == 1 && dir == Dir::Value(0), 100);
         assert_eq!(skip1, [Query { k: 3, alt: 0 }]);
         assert_eq!(plan(&an, &|_, _| false, 2).len(), 2);
-        let _ = OTHERWISE;
     }
 }

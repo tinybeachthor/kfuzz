@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kfuzz_concolic::sites::{Category, Kind};
 use rustdoc_types::{Crate, Function, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Generics, Id, Item, ItemEnum, TraitBoundModifier, Type, Visibility, WherePredicate};
 
 /// The rustdoc JSON format `rustdoc-types` (pinned in Cargo.toml) understands.
@@ -119,12 +120,26 @@ pub struct Found {
 /// skip = ["internal::dangerous"]       # never fuzz these
 /// expect_panic = ["parse::strict"]     # a panic is not a failure
 /// expect_hang = ["serve"]              # an async fn that is not meant to complete
+/// deny = ["dyn-call", "ffi"]           # blind spots that fail `lint` and `ci`
+/// allow = ["ffi::wrapper"]             # functions `deny` does not apply to
 /// ```
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
     pub skip: Vec<String>,
     pub expect_panic: Vec<String>,
     pub expect_hang: Vec<String>,
+    pub deny: Vec<Category>,
+    pub allow: Vec<String>,
+}
+
+/// A `deny` entry: a category that code can avoid.
+fn deniable(code: &str) -> Result<Category, String> {
+    let valid = || Category::ALL.iter().filter(|c| c.kind() == Kind::Code).map(|c| c.code()).collect::<Vec<_>>().join(", ");
+    match Category::from_code(code) {
+        Some(c) if c.kind() == Kind::Code => Ok(c),
+        Some(_) => Err(format!("kfuzz.toml: `deny`: `{code}` is a gap in kfuzz, not in your code, and cannot be denied (deniable: {})", valid())),
+        None => Err(format!("kfuzz.toml: `deny`: there is no category `{code}` (deniable: {})", valid())),
+    }
 }
 
 impl Config {
@@ -142,7 +157,9 @@ impl Config {
                 "skip" => cfg.skip = list()?,
                 "expect_panic" => cfg.expect_panic = list()?,
                 "expect_hang" => cfg.expect_hang = list()?,
-                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip`, `expect_panic` or `expect_hang`)")),
+                "deny" => cfg.deny = list()?.iter().map(|c| deniable(c)).collect::<Result<_, _>>()?,
+                "allow" => cfg.allow = list()?,
+                other => return Err(format!("kfuzz.toml: unknown key `{other}` (expected `skip`, `expect_panic`, `expect_hang`, `deny` or `allow`)")),
             }
         }
         Ok(cfg)
@@ -157,7 +174,7 @@ impl Config {
 }
 
 /// `crate_name::m::f`, `crate::m::f` and `m::f` all name the same function.
-fn normalize(path: &str, krate: &str) -> String {
+pub fn normalize(path: &str, krate: &str) -> String {
     let p = path.trim();
     for prefix in ["crate::", "self::"] {
         if let Some(rest) = p.strip_prefix(prefix) {
@@ -852,14 +869,20 @@ mod tests {
     }
 
     #[test]
-    fn the_config_takes_two_lists_and_rejects_everything_else() {
+    fn the_config_takes_its_lists_and_rejects_everything_else() {
         let c = Config::parse("skip = [\"a::b\"]\nexpect_panic = [\"c\", \"D::e\"]\nexpect_hang = [\"serve\"]\n").unwrap();
-        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()], expect_hang: vec!["serve".into()] });
+        assert_eq!(c, Config { skip: vec!["a::b".into()], expect_panic: vec!["c".into(), "D::e".into()], expect_hang: vec!["serve".into()], ..Config::default() });
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::parse("skp = []").unwrap_err().contains("unknown key `skp`"));
         assert!(Config::parse("skip = \"a\"").unwrap_err().contains("must be a list of strings"));
         assert!(Config::parse("skip = [1]").unwrap_err().contains("must be a list of strings"));
         assert!(Config::parse("skip = [").unwrap_err().contains("kfuzz.toml"));
+        let c = Config::parse("deny = [\"dyn-call\", \"recursion\"]\nallow = [\"m::f\"]").unwrap();
+        assert_eq!((c.deny, c.allow), (vec![Category::DynCall, Category::Recursion], vec!["m::f".to_string()]));
+        let unknown = Config::parse("deny = [\"unsafe\"]").unwrap_err();
+        assert!(unknown.contains("no category `unsafe`") && unknown.contains("dyn-call"), "{unknown}");
+        let gap = Config::parse("deny = [\"slice-length\"]").unwrap_err();
+        assert!(gap.contains("gap in kfuzz") && !gap.contains("slice-length,"), "{gap}");
     }
 
     #[test]

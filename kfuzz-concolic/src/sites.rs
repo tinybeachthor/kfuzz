@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use kfuzz_sym::blind::{Category, Kind};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SiteKind {
     /// A `switchInt`: the values with their own target, and whether `otherwise` can happen.
@@ -118,6 +120,36 @@ pub fn parse_functions(text: &str) -> HashMap<u64, Function> {
     out
 }
 
+/// A place where the analysis loses track (see [`Category`]), from the inventory's `B` lines.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlindSpot {
+    pub func: String,
+    /// The source span, in rustc's diagnostic form.
+    pub span: String,
+    pub category: Category,
+    /// What it is about (the function called), or empty.
+    pub detail: String,
+}
+
+/// The blind spots of one crate's inventory, sorted, each once.
+pub fn blind_spots(dir: &Path, krate: &str) -> Vec<BlindSpot> {
+    std::fs::read_to_string(dir.join(format!("{krate}.tsv"))).map(|t| parse_blind_spots(&t)).unwrap_or_default()
+}
+
+pub fn parse_blind_spots(text: &str) -> Vec<BlindSpot> {
+    let mut out: Vec<BlindSpot> = text
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let [_, "B", code, func, span, detail] = f.as_slice() else { return None };
+            Some(BlindSpot { func: func.to_string(), span: span.to_string(), category: Category::from_code(code)?, detail: detail.to_string() })
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// `file:l1:c1: l2:c2` (rustc's diagnostic form of a span) → the file and both lines.
 pub fn span_lines(span: &str) -> Option<(String, (u32, u32))> {
     let (start, end) = span.rsplit_once(": ")?;
@@ -141,6 +173,18 @@ mod tests {
         assert_eq!(s.get(0xff).unwrap().kind, SiteKind::Assert { kind: 1 });
         assert_eq!(s.get(0x10).unwrap().kind, SiteKind::Switch { values: vec![], otherwise: false });
         assert_eq!(s.get(0x2a).unwrap().func, "m::f");
+    }
+
+    #[test]
+    fn blind_spot_lines_are_read_once_each_and_are_not_sites() {
+        let t = "a\tB\tdyn-call\tm::f\tsrc/lib.rs:3:5: 3:9\t\na\tB\tdyn-call\tm::f\tsrc/lib.rs:3:5: 3:9\t\na\tB\topaque-call\tm::f\tsrc/lib.rs:4:5: 4:9\tstd::f\na\tB\tnot-a-code\tm::f\tx\t\na\tB\tfloat\tshort\n";
+        let b = parse_blind_spots(t);
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].category, b[1].category, b[1].detail.as_str()), (Category::DynCall, Category::OpaqueCall, "std::f"));
+        let mut s = Sites::default();
+        s.parse(t);
+        assert!(s.0.is_empty());
+        assert!(parse_functions(t).is_empty());
     }
 
     #[test]

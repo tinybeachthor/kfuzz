@@ -73,7 +73,7 @@ fn main() {
             }
         };
         if verbose || f.input.is_some() {
-            println!("  {what}: {:?} {site} -> direction {:#x} (with the path: {:?})", f.what, f.dir, f.with_path);
+            println!("  {what}: {:?} {site} -> direction {} (with the path: {:?})", f.what, f.dir, f.with_path);
         }
         if let (Some(input), Some(dir)) = (&f.input, &out) {
             let _ = std::fs::create_dir_all(dir);
