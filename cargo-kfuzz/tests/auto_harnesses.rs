@@ -95,14 +95,61 @@ impl Counter {
     pub fn new(n: u32) -> Counter {
         Counter(n)
     }
-    pub fn bump(&mut self) {
-        self.0 += 1;
+    pub fn bump(&mut self, by: u32) {
+        self.0 += by;
     }
 }
 
 pub mod nested {
     pub fn deep(x: i32) -> i32 {
         x / (x - 5)
+    }
+}
+
+// generic parameters, as parsers take their input
+pub fn view(text: impl AsRef<str>, raw: &[u8]) -> usize {
+    text.as_ref().len() + raw.len()
+}
+pub fn utf8<I: AsRef<[u8]> + ?Sized>(input: &I) -> Option<&str> {
+    std::str::from_utf8(input.as_ref()).ok()
+}
+pub fn owned<S>(s: S) -> String
+where
+    S: Into<String>,
+{
+    s.into()
+}
+pub fn open(_path: impl AsRef<std::path::Path>) {}
+
+// methods, on a type with a `new()` and on one with only `Default`
+pub struct Parser;
+impl Parser {
+    pub fn new() -> Self {
+        Parser
+    }
+    pub fn parse<I: AsRef<[u8]>>(&self, input: I) -> usize {
+        input.as_ref().len()
+    }
+    pub async fn fetch(&self, key: impl AsRef<str>) -> usize {
+        key.as_ref().len()
+    }
+    // nothing but `self`: left out, unless the scheduler's seed has something to vary
+    pub fn version(&self) -> u8 {
+        1
+    }
+    pub async fn flush(&self) {}
+}
+#[derive(Default)]
+pub struct Tally(u32);
+impl Tally {
+    pub fn add(&mut self, n: u8) {
+        self.0 += u32::from(n);
+    }
+    pub fn seen(&self, _from: u8) -> &u32 {
+        &self.0
+    }
+    pub fn total(self, extra: u32) -> u32 {
+        self.0.wrapping_add(extra)
     }
 }
 "#;
@@ -147,6 +194,16 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
 
     let want: BTreeSet<String> = [
         "auto_Counter__new",
+        "auto_Parser__fetch",
+        "auto_Parser__flush",
+        "auto_Parser__new",
+        "auto_Parser__parse",
+        "auto_Tally__add",
+        "auto_Tally__seen",
+        "auto_Tally__total",
+        "auto_owned",
+        "auto_utf8",
+        "auto_view",
         "auto_boxed",
         "auto_contracted",
         "auto_head",
@@ -176,18 +233,20 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     for want in [
         "skip   add: has a hand-written #[kfuzz::harness]",
         "skip   skipped_by_config: skipped by kfuzz.toml",
-        "skip   generic: generic",
+        "skip   generic: parameter `_t`: generic parameter `T` has no bound kfuzz can decode",
+        "skip   open: parameter `_path`: `impl Trait`: a file name, which kfuzz does not make up",
         "skip   raw: unsafe",
         "skip   slow: has a hand-written #[kfuzz::harness]",
-        "skip   Counter::bump: takes `self`",
+        "skip   Counter::bump: takes `self`: `Counter` has no public `new()` without arguments that returns it, and does not implement `Default`",
         "skip   takes_opaque: parameter `_o`: `Opaque` does not implement `kfuzz::Arbitrary`",
+        "skip   Parser::version: takes only `self`: nothing for the fuzzer to vary",
     ] {
         assert!(said.contains(want), "missing `{want}` in\n{said}");
     }
     assert!(!said.contains("skip   hidden") && !said.contains("__kfuzz"), "{said}");
     assert!(!said.contains("check_add:"), "the generated harness function is not reported as skipped:\n{said}");
-    assert!(said.contains("2 hand-written, 10 auto (7 public function(s) skipped)"), "{said}");
-    for async_note in ["auto   auto_it::later  (async)", "auto   auto_it::boxed  (async)", "auto   auto_it::serve  (async, may hang)"] {
+    assert!(said.contains("2 hand-written, 20 auto (9 public function(s) skipped)"), "{said}");
+    for async_note in ["auto   auto_it::later  (async)", "auto   auto_it::boxed  (async)", "auto   auto_it::serve  (async, may hang)", "auto   auto_it::Parser::flush  (async)"] {
         assert!(said.contains(async_note), "missing `{async_note}` in\n{said}");
     }
     assert!(!said.contains("skip   later") && !said.contains("skip   boxed"), "async functions are fuzzed now: {said}");
@@ -216,6 +275,33 @@ fn init_makes_a_target_for_every_function_it_can_feed_and_says_why_not_for_the_r
     assert!(src("auto_Counter__new").contains("auto_it::Counter::new(a0)"));
     assert!(src("auto_hidden").contains("auto_it::hidden(a0)"), "a re-exported function is called by its public path");
     assert!(src("auto_nested__deep").contains("auto_it::nested::deep(a0)"));
+
+    // a generic parameter is given the type its bounds accept
+    for (name, wants) in [
+        ("auto_view", ["let a0: String = input.any();", "auto_it::view(a0, &a1)"]),
+        ("auto_utf8", ["let a0: Vec<u8> = input.any();", "auto_it::utf8(&a0)"]),
+        ("auto_owned", ["let a0: String = input.any();", "auto_it::owned(a0)"]),
+        // and a method is called on a value of its type
+        ("auto_Parser__parse", ["let mut recv = auto_it::Parser::new();", "auto_it::Parser::parse(&recv, a0)"]),
+        ("auto_Tally__add", ["let mut recv = <auto_it::Tally as std::default::Default>::default();", "auto_it::Tally::add(&mut recv, a0)"]),
+        ("auto_Tally__total", ["<auto_it::Tally as std::default::Default>::default();", "auto_it::Tally::total(recv, a0)"]),
+        ("auto_Tally__seen", ["let a0 = input.any();", "auto_it::Tally::seen(&recv, a0)"]),
+        ("auto_Parser__flush", ["let seed = input.bytes::<8>();", "auto_it::Parser::flush(&recv).await"]),
+        ("auto_Parser__fetch", ["let a0: String = input.any();", "auto_it::Parser::fetch(&recv, a0).await"]),
+    ] {
+        let s = src(name);
+        for want in wants {
+            assert!(s.contains(want), "missing `{want}` in\n{s}");
+        }
+    }
+    // the targets compile: the calls, the types named and the borrows of the receivers
+    let check = Command::new("cargo")
+        .args(["+nightly", "check", "-Zprofile-rustflags", "--bins", "--no-default-features", "--features", "concolic"])
+        .current_dir(root.join("fuzz"))
+        .env_remove("CARGO")
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", text(&check));
 
     // async targets: awaited on the runtime, seed after the arguments, a hang is a finding unless allowed
     let boxed = src("auto_boxed");
@@ -286,6 +372,9 @@ fn fuzz_picks_auto_harnesses_by_name_or_by_function_path() {
         assert_eq!(code, Some(0), "{want}: {said}");
         assert!(ran.contains("run auto_nested__deep ") && ran.lines().count() == 1, "{want}: {ran}");
     }
+    let (code, said, ran) = run("Parser::parse");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(ran.contains("run auto_Parser__parse ") && ran.lines().count() == 1, "a method by its path: {ran}");
     let (code, _, ran) = run("check_add");
     assert_eq!(code, Some(0));
     assert!(ran.contains("run check_add ") && ran.lines().count() == 1, "{ran}");
