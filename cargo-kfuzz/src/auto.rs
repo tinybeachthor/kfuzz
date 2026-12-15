@@ -6,7 +6,8 @@
 //! non-generic type), and every parameter is a type `kfuzz::Arbitrary` can build.
 //! A generic parameter (`impl AsRef<str>`, `I: AsRef<[u8]>`) is built as the
 //! `String` or `Vec<u8>` its bounds accept. A method is called on a `new()` or
-//! `Default` value of its type. An `async fn`, or a function returning `impl
+//! `Default` value of its type; one that takes only `self` has nothing to vary and
+//! is left out, unless it is async. An `async fn`, or a function returning `impl
 //! Future`, is awaited on kfuzz's Tokio runtime. Everything else is reported with
 //! the reason it was left out.
 //!
@@ -571,13 +572,20 @@ impl Discovery<'_> {
         if f.sig.is_c_variadic {
             return Err("variadic".into());
         }
+        let is_async = f.header.is_async || self.returns_future(f);
         let (receiver, params) = match f.sig.inputs.split_first() {
-            Some(((name, ty), rest)) if name == "self" => (Some(self.receiver(ty, owner).map_err(|why| format!("takes `self`: {why}"))?), rest),
+            Some(((name, ty), rest)) if name == "self" => {
+                // one run on one value, unless the scheduler's seed varies an async one
+                if rest.is_empty() && !is_async {
+                    return Err("takes only `self`: nothing for the fuzzer to vary".into());
+                }
+                (Some(self.receiver(ty, owner).map_err(|why| format!("takes `self`: {why}"))?), rest)
+            }
             _ => (None, f.sig.inputs.as_slice()),
         };
         self.check_generics(&f.generics, params)?;
         let args = params.iter().map(|(name, ty)| self.arg(ty, &f.generics).map_err(|why| format!("parameter `{name}`: {why}"))).collect::<Result<Vec<_>, _>>()?;
-        Ok(Shape { receiver, args, is_async: f.header.is_async || self.returns_future(f) })
+        Ok(Shape { receiver, args, is_async })
     }
 
     /// A target can only choose a type parameter that is the type of an argument, or what
@@ -1094,6 +1102,9 @@ mod tests {
     #[test]
     fn a_method_is_fuzzed_when_its_type_has_a_new_or_a_default() {
         let parse = function(&[("self", me()), ("input", generic("I"))], json!(null), json!([type_param("I", &[as_ref(bytes())])]), json!([]));
+        // nothing but `self`, and async: the scheduler's seed still varies the runs
+        let mut flush = plain(&[("self", me())]);
+        flush["function"]["header"]["is_async"] = json!(true);
         let found = types(&[
             (
                 "Parser",
@@ -1102,25 +1113,28 @@ mod tests {
                     ("new", new_returning(generic("Self"))),
                     ("parse", parse),
                     ("push", plain(&[("self", refer(true, generic("Self"))), ("b", u8_())])),
-                    ("finish", plain(&[("self", generic("Self"))])),
+                    ("finish", plain(&[("self", generic("Self")), ("n", u8_())])),
                     // `self: &Parser`, the type by name
-                    ("named", plain(&[("self", refer(false, json!("@")))])),
+                    ("named", plain(&[("self", refer(false, json!("@"))), ("n", u8_())])),
+                    ("flush", flush),
+                    ("len", plain(&[("self", me())])),
                 ],
                 true,
             ),
-            ("Options", json!([]), vec![("get", plain(&[("self", me())]))], true),
+            ("Options", json!([]), vec![("get", plain(&[("self", me()), ("n", u8_())]))], true),
             // a `new` that takes something is not used, and `Default` is
-            ("Buffer", json!([]), vec![("new", plain(&[("n", u8_())])), ("len", plain(&[("self", me())]))], true),
+            ("Buffer", json!([]), vec![("new", plain(&[("n", u8_())])), ("at", plain(&[("self", me()), ("n", u8_())]))], true),
         ]);
         let got: Vec<(&str, Option<Receiver>)> = found.targets.iter().map(|t| (t.path.as_str(), t.receiver)).collect();
         let on = |make, takes| Some(Receiver { make, takes });
         assert_eq!(
             got,
             [
-                ("Buffer::len", on(Make::Default, SelfKind::Ref)),
+                ("Buffer::at", on(Make::Default, SelfKind::Ref)),
                 ("Buffer::new", None),
                 ("Options::get", on(Make::Default, SelfKind::Ref)),
                 ("Parser::finish", on(Make::New, SelfKind::Value)),
+                ("Parser::flush", on(Make::New, SelfKind::Ref)),
                 ("Parser::named", on(Make::New, SelfKind::Ref)),
                 ("Parser::new", None),
                 ("Parser::parse", on(Make::New, SelfKind::Ref)),
@@ -1131,28 +1145,32 @@ mod tests {
         );
         let parse = found.targets.iter().find(|t| t.path == "Parser::parse").unwrap();
         assert_eq!((parse.name.as_str(), parse.args.as_slice()), ("auto_Parser__parse", &[Arg::Named(Concrete::Bytes)][..]), "`self` is not an argument");
+        let skipped: Vec<(&str, &str)> = found.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+        assert_eq!(skipped, [("Parser::len", "takes only `self`: nothing for the fuzzer to vary")]);
     }
 
     #[test]
     fn a_method_that_cannot_be_called_says_why() {
-        let get = || ("get", plain(&[("self", me())]));
+        let get = || ("get", plain(&[("self", me()), ("n", u8_())]));
         let boxed = json!({"resolved_path": path(110, "Box", Some(generic("Self")))});
         let forever = json!({"borrowed_ref": {"lifetime": "'static", "is_mutable": false, "type": generic("Self")}});
         let found = types(&[
             // `new` takes an argument, or returns something else
-            ("Strict", json!([]), vec![("new", plain(&[("n", u8_())])), get()], false),
+            // with only `self` there is nothing to fuzz, whether or not a value can be built
+            ("Strict", json!([]), vec![("new", plain(&[("n", u8_())])), get(), ("peek", plain(&[("self", me())]))], false),
             ("Maybe", json!([]), vec![("new", new_returning(json!({"resolved_path": path(110, "Box", Some(generic("Self")))}))), get()], false),
             ("Wrapper", json!([type_param("T", &[])]), vec![get()], true),
             (
                 "Odd",
                 json!([]),
-                vec![("boxed", plain(&[("self", boxed)])), ("forever", plain(&[("self", forever)])), ("same", plain(&[("self", me()), ("other", me())]))],
+                vec![("boxed", plain(&[("self", boxed), ("n", u8_())])), ("forever", plain(&[("self", forever), ("n", u8_())])), ("same", plain(&[("self", me()), ("other", me())]))],
                 true,
             ),
         ]);
         let reason = |path: &str| found.skipped.iter().find(|s| s.path == path).map_or_else(|| panic!("{path} was not skipped: {found:?}"), |s| s.reason.as_str());
         let none = "has no public `new()` without arguments that returns it, and does not implement `Default`";
         assert_eq!(reason("Strict::get"), format!("takes `self`: `Strict` {none}"));
+        assert_eq!(reason("Strict::peek"), "takes only `self`: nothing for the fuzzer to vary");
         assert_eq!(reason("Maybe::get"), format!("takes `self`: `Maybe` {none}"));
         assert_eq!(reason("Wrapper::get"), "takes `self`: `Wrapper` is generic");
         assert_eq!(reason("Odd::boxed"), "takes `self`: only `self`, `&self` and `&mut self` are supported");

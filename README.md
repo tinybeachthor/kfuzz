@@ -147,13 +147,14 @@ nightly writes another.
   `auto_Parser__parse` (written `Parser::parse(&recv, a0)`, so that a trait
   method of the same name is not called instead). Only that one state of the
   value is explored: a method that needs something set up first wants a
-  hand-written harness. A method without parameters has nothing to vary, and
-  still gets a target, which runs that one path.
+  hand-written harness. A method that takes only `self` has nothing for the
+  fuzzer to vary and gets no target, unless it is async (the scheduler seed
+  varies the interleavings).
 - **Which not, and why.** `init` prints every public function it left out with
   the reason: a generic parameter it cannot choose a type for, a method on a
-  type it cannot build, `unsafe`, non-Rust ABI, a type from another crate, a
-  type without `Arbitrary`, a `&'static` reference, an array that is too long,
-  and so on. Functions that have a hand-written `#[kfuzz::harness]` are left to
+  type it cannot build or that takes only `self`, `unsafe`, non-Rust ABI, a
+  type from another crate, a type without `Arbitrary`, a `&'static` reference,
+  an array that is too long, and so on. Functions that have a hand-written `#[kfuzz::harness]` are left to
   it. The functions of an `impl` over type parameters (`impl<T> Wrapper<T>`) are
   not listed at all.
 - **How the target is written.** It spells a type only where the call does not
