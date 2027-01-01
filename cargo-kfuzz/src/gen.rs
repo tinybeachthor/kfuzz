@@ -29,7 +29,7 @@ const SANCOV: &[&str] = &[
     "-Ccodegen-units=1",
 ];
 
-use crate::auto::{Arg, Target, GENERATED_MARK};
+use crate::auto::{Arg, Concrete, Make, SelfKind, Target, GENERATED_MARK};
 
 /// Name of the cargo profile `--engine libafl` builds with.
 pub const LIBAFL_PROFILE: &str = "kfuzz-libafl";
@@ -113,7 +113,8 @@ pub fn fuzz_target(path: &str, source_file: &str) -> String {
 }
 
 /// The `let` statements that decode `args` from `input` (named `<prefix>0`, `<prefix>1`, ...),
-/// and the argument list to call with. No type is ever written: the call fixes each one.
+/// and the argument list to call with. A type is written only for what the call does not
+/// fix, a generic parameter.
 fn bindings(prefix: &str, input: &str, args: &[Arg], indent: &str) -> (String, String) {
     let (mut lets, mut call) = (String::new(), Vec::new());
     for (i, a) in args.iter().enumerate() {
@@ -125,6 +126,9 @@ fn bindings(prefix: &str, input: &str, args: &[Arg], indent: &str) -> (String, S
             Arg::RefSlice { mutable: false } => (format!("let {v}: Vec<_> = {input}.any();"), format!("&{v}")),
             Arg::RefSlice { mutable: true } => (format!("let mut {v}: Vec<_> = {input}.any();"), format!("&mut {v}")),
             Arg::RefStr => (format!("let {v}: String = {input}.any();"), format!("&{v}")),
+            Arg::Named(ty) => (format!("let {v}: {} = {input}.any();", type_name(ty)), v.clone()),
+            Arg::RefNamed { ty, mutable: false } => (format!("let {v}: {} = {input}.any();", type_name(ty)), format!("&{v}")),
+            Arg::RefNamed { ty, mutable: true } => (format!("let mut {v}: {} = {input}.any();", type_name(ty)), format!("&mut {v}")),
         };
         lets.push_str(&format!("{indent}{decl}\n"));
         call.push(passed);
@@ -132,9 +136,36 @@ fn bindings(prefix: &str, input: &str, args: &[Arg], indent: &str) -> (String, S
     (lets, call.join(", "))
 }
 
+fn type_name(ty: Concrete) -> &'static str {
+    match ty {
+        Concrete::String => "String",
+        Concrete::Bytes => "Vec<u8>",
+    }
+}
+
+/// For a method, the statement that builds the value it is called on, and `call` with that
+/// value in front: the method is called as `Type::method(&recv, ..)`, so that an inherent
+/// method is the one called even where a trait in scope has one of the same name.
+fn receiver(krate: &str, t: &Target, call: String) -> (String, String) {
+    let Some(r) = t.receiver else { return (String::new(), call) };
+    let ty = format!("{krate}::{}", t.path.rsplit_once("::").map_or("", |(ty, _)| ty));
+    let make = match r.make {
+        Make::New => format!("{ty}::new()"),
+        Make::Default => format!("<{ty} as std::default::Default>::default()"),
+    };
+    let this = match r.takes {
+        SelfKind::Value => "recv",
+        SelfKind::Ref => "&recv",
+        SelfKind::RefMut => "&mut recv",
+    };
+    let call = if call.is_empty() { this.to_string() } else { format!("{this}, {call}") };
+    (format!("let mut recv = {make};"), call)
+}
+
 /// The fuzz target of an auto-harness for `t`, a function of crate `krate`.
 pub fn auto_target(krate: &str, t: &Target) -> String {
     let (lets, call) = bindings("a", "input", &t.args, "    ");
+    let (recv, call) = receiver(krate, t, call);
     let target = format!("{krate}::{}", t.path);
     // The precondition takes its arguments by value, so it gets a second decoding of the
     // same bytes: no `Clone` needed, and the arguments it sees are the ones `f` gets.
@@ -147,11 +178,18 @@ pub fn auto_target(krate: &str, t: &Target) -> String {
     // what it returned goes to the snapshot when outcomes are recorded (`Debug`, if the
     // type has it: see `kfuzz::outcome::Out`)
     let record = "{ use kfuzz::rt::{OutputDebug as _, OutputOpaque as _}; (&kfuzz::rt::Out(&out)).kfuzz_output(); }";
+    // the receiver of an async method is built inside the runtime, which `new()` may need;
+    // that of a sync one outside `expecting_panic`, which is about the method
+    let (make, inside) = match (recv.is_empty(), t.is_async) {
+        (true, _) => (String::new(), String::new()),
+        (false, false) => (format!("    {recv}\n"), String::new()),
+        (false, true) => (String::new(), format!("{recv}\n        ")),
+    };
     let (seed, run) = if t.is_async {
         let runner = if t.expect_hang { "kfuzz::rt::block_on_expecting_hang" } else { "kfuzz::rt::block_on" };
         (
             "    let seed = input.bytes::<8>();\n",
-            format!("let _ = {runner}(seed, async {{\n        let out = {target}({call}).await;\n        {record}\n        let _ = std::hint::black_box(out);\n    }});"),
+            format!("let _ = {runner}(seed, async {{\n        {inside}let out = {target}({call}).await;\n        {record}\n        let _ = std::hint::black_box(out);\n    }});"),
         )
     } else {
         ("", format!("let out = {target}({call});\n    {record}\n    let _ = std::hint::black_box(out);"))
@@ -169,7 +207,7 @@ pub fn auto_target(krate: &str, t: &Target) -> String {
          #[allow(dead_code)]\n\
          fn run(data: &[u8]) {{\n\
          {pre}    let mut input = kfuzz::Input::new(data);\n\
-         {lets}{seed}{body}\
+         {lets}{seed}{make}{body}\
          }}\n\n\
          #[cfg(not(any(feature = \"libafl\", feature = \"concolic\")))]\n\
          libfuzzer_sys::fuzz_target!(|data: &[u8]| run(data));\n\n\
@@ -183,9 +221,10 @@ pub fn auto_target(krate: &str, t: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auto::Receiver;
 
     fn target(args: Vec<Arg>, pre: Option<&str>, expect_panic: bool) -> Target {
-        Target { path: "m::f".into(), name: "auto_m__f".into(), args, pre: pre.map(String::from), is_async: false, expect_panic, expect_hang: false }
+        Target { path: "m::f".into(), name: "auto_m__f".into(), receiver: None, args, pre: pre.map(String::from), is_async: false, expect_panic, expect_hang: false }
     }
 
     fn async_target(expect_panic: bool, expect_hang: bool) -> Target {
@@ -263,6 +302,39 @@ mod tests {
             assert!(s.contains(want), "missing `{want}` in\n{s}");
         }
         assert!(!s.contains("expecting_panic") && !s.contains("__kfuzz_pre_"), "{s}");
+    }
+
+    #[test]
+    fn a_generic_argument_is_given_its_type() {
+        let args = vec![Arg::Named(Concrete::String), Arg::Named(Concrete::Bytes), Arg::RefNamed { ty: Concrete::Bytes, mutable: false }, Arg::RefNamed { ty: Concrete::String, mutable: true }];
+        let s = auto_target("c", &target(args, Some("m::__kfuzz_pre_f"), false));
+        for want in ["let a0: String = input.any();", "let a1: Vec<u8> = input.any();", "let a2: Vec<u8> = input.any();", "let mut a3: String = input.any();", "c::m::f(a0, a1, &a2, &mut a3);", "let p1: Vec<u8> = again.any();"] {
+            assert!(s.contains(want), "missing `{want}` in\n{s}");
+        }
+    }
+
+    fn method(make: Make, takes: SelfKind, args: Vec<Arg>) -> Target {
+        Target { path: "m::T::f".into(), receiver: Some(Receiver { make, takes }), ..target(args, None, false) }
+    }
+
+    #[test]
+    fn a_method_is_called_on_a_value_built_first() {
+        let s = auto_target("c", &method(Make::New, SelfKind::Ref, vec![Arg::Owned]));
+        let (decode, make, call) = (s.find("let a0 = input.any();").unwrap(), s.find("let mut recv = c::m::T::new();").unwrap(), s.find("let out = c::m::T::f(&recv, a0);").unwrap());
+        assert!(decode < make && make < call, "{s}");
+        let s = auto_target("c", &method(Make::Default, SelfKind::RefMut, vec![]));
+        assert!(s.contains("let mut recv = <c::m::T as std::default::Default>::default();") && s.contains("c::m::T::f(&mut recv);"), "{s}");
+        let s = auto_target("c", &method(Make::New, SelfKind::Value, vec![]));
+        assert!(s.contains("c::m::T::f(recv);"), "{s}");
+    }
+
+    #[test]
+    fn a_receiver_is_built_outside_the_panic_guard_and_inside_the_runtime() {
+        let s = auto_target("c", &Target { expect_panic: true, ..method(Make::New, SelfKind::Ref, vec![]) });
+        assert!(s.find("T::new()").unwrap() < s.find("expecting_panic(").unwrap(), "{s}");
+        let s = auto_target("c", &Target { is_async: true, ..method(Make::New, SelfKind::Ref, vec![]) });
+        let (run, make, call) = (s.find("kfuzz::rt::block_on(seed, async {").unwrap(), s.find("T::new()").unwrap(), s.find("c::m::T::f(&recv).await").unwrap());
+        assert!(run < make && make < call, "{s}");
     }
 
     #[test]
