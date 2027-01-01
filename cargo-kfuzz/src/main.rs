@@ -260,8 +260,8 @@ fn init(o: &Opts) -> Result<(), String> {
     let krate = pkg.replace('-', "_");
 
     let all_hand = discover::find(&o.root)?;
+    let cfg = auto::Config::load(&o.root)?;
     let found = if o.auto {
-        let cfg = auto::Config::load(&o.root)?;
         let json = auto::run_rustdoc(&o.root, &toolchain(o), &pkg)?;
         let doc = auto::load(&json)?;
         let has_harness: Vec<String> = all_hand.iter().map(|h| h.target.clone()).filter(|t| !t.is_empty()).collect();
@@ -330,7 +330,7 @@ fn init(o: &Opts) -> Result<(), String> {
     }
     let tokio = hand.iter().any(|h| h.is_async) || targets.iter().any(|t| t.is_async);
     let deps_from = util::manifest_with_kfuzz(&manifest, util::kfuzz_checkout().as_deref());
-    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&deps_from), &util::kfuzz_libafl_dep_line(&deps_from), &util::kfuzz_sym_dep_line(&deps_from), &names, tokio);
+    let toml = gen::cargo_toml(&pkg, &util::kfuzz_dep_line(&deps_from), &util::kfuzz_libafl_dep_line(&deps_from), &util::kfuzz_sym_dep_line(&deps_from), &names, tokio, &cfg.instrument);
     fs::write(fuzz.join("Cargo.toml"), toml).map_err(|e| e.to_string())?;
     println!(
         "wrote {} fuzz target(s) to {}: {} hand-written, {} auto ({} public function(s) skipped)",
@@ -674,7 +674,7 @@ fn build_concolic(o: &Opts, jobs: &[FuzzJob]) -> Result<(), String> {
     // cargo notices neither that the compiler wrapper changed nor that the environment it
     // reads did, so a build made by another `kfuzz-rustc`, or for another set of crates, is
     // thrown away
-    let instrument = instrument_list(&krate, jobs);
+    let instrument = instrument_list(&krate, &auto::Config::load(&root)?.instrument, jobs);
     let stamp = format!("{}|{instrument}|{}", driver_stamp(&driver), std::env::var("KFUZZ_INLINE_THRESHOLD").unwrap_or_default());
     let stamp_file = concolic_dir(&root).join("driver.stamp");
     if fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
@@ -730,12 +730,14 @@ fn artifact(cargo_output: &str, package: &str) -> Option<String> {
     })
 }
 
-/// The crates `kfuzz-rustc` instruments: the crate under test, `kfuzz`, and each generated
+/// The crates `kfuzz-rustc` instruments: the crate under test, the dependencies named by
+/// `instrument` in `kfuzz.toml`, `kfuzz`, and each generated
 /// target (a binary crate named after its harness, whose `run` decodes the input and calls
 /// the function under test: if it were not instrumented, the values would lose their
 /// symbolic state at the first call).
-fn instrument_list(krate: &str, jobs: &[FuzzJob]) -> String {
+fn instrument_list(krate: &str, extra: &[String], jobs: &[FuzzJob]) -> String {
     let mut names = vec![krate.to_string(), "kfuzz".to_string()];
+    names.extend(extra.iter().map(|e| e.replace('-', "_")));
     names.extend(jobs.iter().map(|j| j.name.replace('-', "_")));
     names.join(",")
 }
@@ -794,8 +796,9 @@ mod tests {
     #[test]
     fn the_generated_targets_are_instrumented_with_the_crate_and_kfuzz() {
         let jobs: Vec<FuzzJob> = ["auto_f", "check-g"].iter().map(|n| FuzzJob { name: n.to_string() }).collect();
-        assert_eq!(instrument_list("my_crate", &jobs), "my_crate,kfuzz,auto_f,check_g");
-        assert_eq!(instrument_list("my_crate", &[]), "my_crate,kfuzz");
+        assert_eq!(instrument_list("my_crate", &[], &jobs), "my_crate,kfuzz,auto_f,check_g");
+        assert_eq!(instrument_list("my_crate", &["my-core".to_string()], &[]), "my_crate,kfuzz,my_core");
+        assert_eq!(instrument_list("my_crate", &[], &[]), "my_crate,kfuzz");
     }
 
     #[test]

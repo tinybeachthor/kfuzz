@@ -115,6 +115,13 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    // A crate that loads an instrumented one has to find `kfuzz_sym` too, and cargo, which
+    // does not know of that dependency, gives it no search path for it: an instrumented
+    // dependency would not load into the crate that uses it.
+    if let Some(dir) = std::env::var_os("KFUZZ_SYM_RLIB").and_then(|r| Path::new(&r).parent().map(Path::to_path_buf)) {
+        args.push("-L".into());
+        args.push(format!("dependency={}", dir.display()));
+    }
     rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut Callbacks))
 }
 
